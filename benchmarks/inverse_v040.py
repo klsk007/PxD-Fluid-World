@@ -57,7 +57,16 @@ def generate(mask, speed, mu, device, steps, dt, ratio, probes, sigma, seed=SEED
     grid = MaskedMACGrid(n, n, name="tube", fluid_mask=~mask).to(device)
     cond = condition_vector(*torch.tensor([speed, 1, mu], dtype=torch.double), grid)
     return sample_sharp_nontwin_observations(
-        grid, cond, steps * ratio, dt / ratio, ratio, probes, sigma, seed, reference_factor=ratio
+        grid,
+        cond,
+        steps * ratio,
+        dt / ratio,
+        ratio,
+        probes,
+        sigma,
+        seed,
+        reference_factor=ratio,
+        advection_scheme="legacy",
     )
 
 

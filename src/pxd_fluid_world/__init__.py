@@ -6,7 +6,7 @@ from .cfdbench import (
     SyntheticCFDBenchDataset,
     estimate_cylinder_velocity,
 )
-from .elliptic_scf import MaskedEllipticSCF, XLSCFState
+from .elliptic_scf import MaskedEllipticSCF, ProjectionPlan, XLSCFState
 from .geometry import (
     MAC,
     DomainMask,
@@ -31,6 +31,7 @@ from .inverse_sensors import (
     PhysicalProbeSpec,
     SharpObservations,
     SparseSensorSpec,
+    V5AssimilationConfig,
     benchmark_adjoint_vs_fd_gradient,
     differentiable_obstacle_alpha,
     freeform_obstacle_alpha,
@@ -39,29 +40,42 @@ from .inverse_sensors import (
     invert_long_horizon_vortex_4dvar,
     invert_operating_conditions,
     obstacle_rollout,
+    rollout_v5,
     sample_sharp_nontwin_observations,
 )
-from .oracle_ns2d import NS2DConfig, NS2DOracle
+from .oracle_ns2d import (
+    BrinkmanIMEXRK2,
+    NS2DConfig,
+    NS2DOracle,
+    brinkman_drag,
+    occupancy,
+    solid_mask,
+    substep_alpha,
+)
 from .world_model import (
     ConditionEncoder,
+    FluxCalibratedBC,
     FNO2dFluidBaseline,
     FNO2dFluidBaselineV3,
-    FluxCalibratedBC,
     MaskedLatentAutoencoder,
     PxDFluidWorldModel,
     PxDFluidWorldModelV2,
     PxDFluidWorldModelV3,
     PxDFluidWorldModelV4,
+    PxDFluidWorldModelV5,
     UnconstrainedFluidBaseline,
     UnconstrainedFluidBaselineV2,
     UnconstrainedFluidBaselineV3,
     UnconstrainedFluidBaselineV4,
+    UnconstrainedFluidBaselineV5,
+    jacobian_matching_loss,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "MAC",
+    "BrinkmanIMEXRK2",
     "CFDBenchCase",
     "CFDBenchDataset",
     "ConditionEncoder",
@@ -81,20 +95,25 @@ __all__ = [
     "NS2DOracle",
     "ObstacleInversionResult",
     "PhysicalProbeSpec",
-    "SharpObservations",
+    "ProjectionPlan",
     "PxDFluidWorldModel",
     "PxDFluidWorldModelV2",
     "PxDFluidWorldModelV3",
     "PxDFluidWorldModelV4",
+    "PxDFluidWorldModelV5",
+    "SharpObservations",
     "SparseSensorSpec",
     "SyntheticCFDBenchDataset",
     "UnconstrainedFluidBaseline",
     "UnconstrainedFluidBaselineV2",
     "UnconstrainedFluidBaselineV3",
     "UnconstrainedFluidBaselineV4",
+    "UnconstrainedFluidBaselineV5",
+    "V5AssimilationConfig",
     "XLSCFState",
     "balance_mac_boundary_flux",
     "benchmark_adjoint_vs_fd_gradient",
+    "brinkman_drag",
     "collocated_to_mac",
     "condition_vector",
     "differentiable_obstacle_alpha",
@@ -105,11 +124,16 @@ __all__ = [
     "invert_hidden_obstacle",
     "invert_long_horizon_vortex_4dvar",
     "invert_operating_conditions",
+    "jacobian_matching_loss",
     "mac_to_collocated",
     "make_cavity_domain",
     "make_cylinder_domain",
     "make_dam_domain",
     "make_tube_domain",
     "obstacle_rollout",
+    "occupancy",
+    "rollout_v5",
     "sample_sharp_nontwin_observations",
+    "solid_mask",
+    "substep_alpha",
 ]

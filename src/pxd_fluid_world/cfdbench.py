@@ -24,7 +24,7 @@ from .geometry import (
     make_dam_domain,
     make_tube_domain,
 )
-from .oracle_ns2d import NS2DOracle
+from .oracle_ns2d import NS2DConfig, NS2DOracle
 
 PROBLEMS = ("cavity", "tube", "dam", "cylinder")
 SUBSETS = ("bc", "geo", "prop")
@@ -287,7 +287,7 @@ class SyntheticCFDBenchDataset(Dataset[Sample]):
             }
             grid = builder[problem](self.nx, self.ny, lx=lx, u_in=speed)
         cond = condition_vector(*torch.tensor((speed, rho, mu), dtype=self.dtype), grid)
-        oracle = NS2DOracle()
+        oracle = NS2DOracle(NS2DConfig(advection_scheme="legacy"))
         initial = oracle.initial_state(cond, grid)
         states = oracle.rollout(initial, cond, grid, self.steps, self.dt)
         fields = torch.cat((mac_to_collocated(initial)[None], mac_to_collocated(states)))

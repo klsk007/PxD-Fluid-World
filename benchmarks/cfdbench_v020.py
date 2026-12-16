@@ -141,7 +141,7 @@ def fine_reference(case, fast):
     n = 16 if fast else 128
     device, g = case.grid.device, case.grid
     fine = MaskedMACGrid(n, n, g.lx, g.ly, name=g.name, u_bc=g.u_bc).to(device)
-    oracle = NS2DOracle(NS2DConfig(preconditioner="multigrid"))
+    oracle = NS2DOracle(NS2DConfig(preconditioner="multigrid", advection_scheme="legacy"))
     cells = F.interpolate(case.cells[:1], (n, n), mode="bilinear", align_corners=False)[0]
     speed, rho, mu = case.cond[:3].tolist()
     dt = 0.2 / (

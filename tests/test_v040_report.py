@@ -7,8 +7,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import pxd_fluid_world as fw
-
 BENCH = Path(__file__).parents[1] / "benchmarks"
 
 
@@ -18,7 +16,7 @@ def report():
 
 
 def test_single_gpu_and_nontwin_acquisitions(report):
-    assert report["mode"] == "gpu" and report["version"] == fw.__version__ == "0.4.0"
+    assert report["mode"] == "gpu" and report["version"] == "0.4.0"
     assert report["environment"]["job"] and report["environment"]["threads"] == 8
     watch = report["gpu_watch"]
     assert watch["samples"] >= 4 and watch["failed_samples"] == 0

@@ -76,7 +76,9 @@ def random_geometries(n, count, held_out):
 def training_data(grid, steps, dt, held_out, count):
     device, n = grid.device, grid.nx
     records, inputs, media, targets = [], [], [], []
-    oracle = NS2DOracle(NS2DConfig(dt=dt / 2, preconditioner="multigrid"))
+    oracle = NS2DOracle(
+        NS2DConfig(dt=dt / 2, preconditioner="multigrid", advection_scheme="legacy")
+    )
     for family, mask, speed, mu, key in random_geometries(n * 2, count, held_out):
         fine = MaskedMACGrid(n * 2, n * 2, name="tube", fluid_mask=~mask).to(device)
         cond = condition_vector(*torch.tensor([speed, 1, mu], dtype=torch.double), fine)

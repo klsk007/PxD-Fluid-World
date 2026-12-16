@@ -9,7 +9,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from . import elliptic_scf
+from . import elliptic_scf, oracle_ns2d
 from .elliptic_scf import MaskedEllipticSCF
 from .geometry import (
     MAC,
@@ -243,7 +243,9 @@ class _FourierBlock(nn.Module):
 class _ConditionedOperator(nn.Module):
     """Two-scale reduction with skip connections, or two full-resolution FNO layers."""
 
-    def __init__(self, channels: int, modes: int, fno: bool, input_channels: int = 8):
+    def __init__(
+        self, channels: int, modes: int, fno: bool, input_channels: int = 8, outputs: int = 3
+    ):
         super().__init__()
         if min(channels, modes) < 1:
             raise ValueError("channels and modes must be positive")
@@ -263,7 +265,7 @@ class _ConditionedOperator(nn.Module):
                 nn.Conv2d(2 * channels, channels, 3, padding=1) for _ in range(2)
             )
             self.decode = nn.Conv2d(channels, channels, 3, padding=1)
-        self.head = nn.Conv2d(channels, 2 if fno else 3, 1)
+        self.head = nn.Conv2d(channels, 2 if fno else outputs, 1)
         # Begin close to the identity before learning residuals over a snapshot interval.
         nn.init.normal_(self.head.weight, std=0.02)
         nn.init.zeros_(self.head.bias)
@@ -939,5 +941,160 @@ class PxDFluidWorldModelV4(PxDFluidWorldModelV2):
 
 class UnconstrainedFluidBaselineV4(PxDFluidWorldModelV4):
     """Same network, permeability drag and face boundary data, without pressure projection."""
+
+    _project = False
+
+
+def jacobian_matching_loss(
+    predicted_pairs: Tensor, reference_pairs: Tensor, *, epsilon: float = 0.01
+) -> Tensor:
+    """Mean relative squared error of central-difference velocity tangents.
+
+    Inputs have shape (batch, directions, 2, ...), plus perturbation first.
+    For V5 the three directions are log viscosity, log inlet speed and a
+    spatial perturbation of geometry alpha. Normalize separately for each
+    sample and direction so a large inflow response cannot hide a small
+    viscosity response. A floor of 1e-6 in RMS handles zero tangents.
+
+    Differentiating the two velocity evaluations with respect to network
+    weights uses only first derivatives of the implicit pressure solve.
+    """
+    if predicted_pairs.shape != reference_pairs.shape or predicted_pairs.ndim < 4:
+        raise ValueError("expected matching (batch, directions, 2, ...) tensors")
+    if predicted_pairs.shape[2] != 2 or not math.isfinite(epsilon) or epsilon <= 0:
+        raise ValueError("expected plus/minus pairs and a positive finite epsilon")
+
+    def tangent(pairs: Tensor) -> Tensor:
+        plus, minus = pairs.unbind(2)
+        return (plus - minus).flatten(2) / (2 * epsilon)
+
+    prediction, target = tangent(predicted_pairs), tangent(reference_pairs.detach())
+    mse = (prediction - target).square().mean(-1)
+    return (mse / target.square().mean(-1).clamp_min(1e-12)).mean()
+
+
+class PxDFluidWorldModelV5(nn.Module):
+    """Learn a closure for both explicit stages of the porous MUSCL integrator.
+
+    Two vector heads have advective and viscous acceleration scales. In
+    particular, the viscous branch has an explicit mu dependence in addition
+    to the FiLM conditioning. Alpha encodes geometry, independent of dt.
+    Pass None as u0_mac to start from the differentiable weighted projection.
+    """
+
+    _project = True
+
+    def __init__(self, channels: int = 16, modes: int = 4):
+        super().__init__()
+        self.operator = _ConditionedOperator(channels, modes, False, input_channels=12, outputs=4)
+
+    def prepare(
+        self,
+        grid: MaskedMACGrid,
+        cond: Tensor,
+        alpha: Tensor,
+        dt: float,
+        *,
+        alpha_min: float = 0.01,
+        kappa_max: float = 1e5,
+        power: float = 3.0,
+        advection_scheme: oracle_ns2d.AdvectionScheme = "muscl",
+        solver: MaskedEllipticSCF | None = None,
+    ) -> oracle_ns2d.BrinkmanIMEXRK2:
+        """Build the projection plans and features for this trial only."""
+        if cond.shape[-1:] != (6,):
+            raise ValueError("expected six condition values")
+        if min(grid.nx, grid.ny) < 2 or alpha.shape[-2:] != (grid.nx, grid.ny):
+            raise ValueError("expected (..., nx, ny) alpha with nx and ny >= 2")
+        grid = grid.to(alpha.device)
+        batch = torch.broadcast_shapes(cond.shape[:-1], alpha.shape[:-2])
+        cond = cond.to(alpha).expand(*batch, 6)
+        chi = oracle_ns2d.occupancy(alpha, alpha_min).expand(*batch, grid.nx, grid.ny)
+        geometry = _geometry_channels(grid).to(cond).expand(*batch, -1, -1, -1)
+        medium = torch.stack((1 - chi, chi, *torch.gradient(chi, dim=(-2, -1))), dim=-3)
+        speed, rho, mu = cond[..., :3].unbind(-1)
+        h = min(grid.dx, grid.dy)
+        scale = speed.abs().clamp_min(1e-3)[..., None, None, None]
+        viscous_rate = (mu / rho)[..., None, None, None] / h**2
+
+        def correction(faces: MAC) -> MAC:
+            cells = mac_to_collocated(faces)
+            inputs = torch.cat((cells / scale, geometry, medium), dim=-3)
+            adv, visc = self.operator(inputs, cond, grid).tanh().chunk(2, dim=-3)
+            rate = scale * (scale * adv / h + 3 * viscous_rate * visc)
+            return collocated_to_mac(rate * grid.fluid_mask)
+
+        return oracle_ns2d.BrinkmanIMEXRK2(
+            grid,
+            cond,
+            alpha,
+            dt,
+            alpha_min=alpha_min,
+            kappa_max=kappa_max,
+            power=power,
+            advection_scheme=advection_scheme,
+            project=self._project,
+            correction=correction,
+            solver=solver,
+        )
+
+    def step(
+        self,
+        u_mac: MAC,
+        cond: Tensor,
+        grid: MaskedMACGrid,
+        dt: float,
+        *,
+        alpha: Tensor,
+        return_pressure: bool = False,
+        **kwargs,
+    ) -> MAC | tuple[MAC, Tensor]:
+        """Advance one interval, optionally returning the final stage pressure."""
+        batch = torch.broadcast_shapes(u_mac[0].shape[:-2], cond.shape[:-1])
+        cond = cond.expand(*batch, -1)
+        stepper = self.prepare(grid, cond, alpha.to(u_mac[0]), dt, **kwargs)
+        return stepper.step(u_mac, return_pressure=return_pressure)
+
+    def forward(
+        self, u_mac: MAC, cond: Tensor, grid: MaskedMACGrid, dt: float, *, alpha: Tensor, **kwargs
+    ) -> MAC:
+        return self.step(u_mac, cond, grid, dt, alpha=alpha, **kwargs)
+
+    def rollout(
+        self,
+        u0_mac: MAC | None,
+        cond: Tensor,
+        grid: MaskedMACGrid,
+        steps: int,
+        dt: float,
+        *,
+        alpha: Tensor,
+        return_pressure: bool = False,
+        **kwargs,
+    ) -> MAC | tuple[MAC, Tensor]:
+        """Reuse one trial's plans across all post-step states stacked on axis -3."""
+        if steps < 1:
+            raise ValueError("rollout needs at least one step")
+        if u0_mac is not None:
+            batch = torch.broadcast_shapes(u0_mac[0].shape[:-2], cond.shape[:-1])
+            cond = cond.expand(*batch, -1)
+            alpha = alpha.to(u0_mac[0])
+        stepper = self.prepare(grid, cond, alpha, dt, **kwargs)
+        state = stepper.initial_state() if u0_mac is None else u0_mac
+        frames, pressures = [], []
+        for _ in range(steps):
+            if return_pressure:
+                state, pressure = stepper.step(state, return_pressure=True)
+                pressures.append(pressure)
+            else:
+                state = stepper.step(state)
+            frames.append(state)
+        u, v = zip(*frames)
+        trajectory = torch.stack(u, -3), torch.stack(v, -3)
+        return (trajectory, torch.stack(pressures, -3)) if return_pressure else trajectory
+
+
+class UnconstrainedFluidBaselineV5(PxDFluidWorldModelV5):
+    """Same initialization and closure, omitting all dynamical pressure solves."""
 
     _project = False

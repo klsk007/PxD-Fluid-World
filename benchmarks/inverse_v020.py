@@ -18,7 +18,7 @@ from pxd_fluid_world.inverse_sensors import (
     invert_operating_conditions,
     obstacle_rollout,
 )
-from pxd_fluid_world.oracle_ns2d import NS2DOracle
+from pxd_fluid_world.oracle_ns2d import NS2DConfig, NS2DOracle
 
 
 def _timed(device, fn, *args, **kwargs):
@@ -41,7 +41,7 @@ def _condition(grid, noisy, fast):
     dt, steps = 0.22 / n, 2 if fast else 4
     speed, mu = 1.1, 0.006
     init_speed, init_mu = 0.82, 0.0035
-    model = NS2DOracle()
+    model = NS2DOracle(NS2DConfig(advection_scheme="legacy"))
     u, v = grid.zeros(dtype=torch.float64)
     u0 = u + 0.7, v
     cond = condition_vector(u.new_tensor(speed), 1.0, u.new_tensor(mu), grid)

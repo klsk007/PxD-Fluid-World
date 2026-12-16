@@ -7,7 +7,12 @@ pressure outlet corresponds to the half-cell dual volume of a boundary face.
 
 from __future__ import annotations
 
+import warnings
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
 from fractions import Fraction
+from time import perf_counter
 from typing import Literal
 from weakref import WeakKeyDictionary
 
@@ -33,9 +38,16 @@ def _ungated_gradient(p: Tensor, grid: MaskedMACGrid) -> MAC:
     )
 
 
-def _face_weights(a: Tensor, grid: MaskedMACGrid) -> MAC:
+def _face_weights(a: Tensor, grid: MaskedMACGrid, harmonic: bool = False) -> MAC:
     # This is alpha * (1 on interior, 2 on outlet, 0 elsewhere).
     # Use the sole adjacent cell value on outlet faces.
+    if harmonic:
+        # Reciprocal of the mean resistance, retaining the outlet half-volume.
+        resistance = _face_weights(a.reciprocal(), grid)
+        return tuple(
+            torch.where(r > 0, (1 + 3 * outlet) / r.clamp_min(torch.finfo(r.dtype).tiny), 0.0)
+            for r, outlet in zip(resistance, grid.outlet)
+        )
     a = a.masked_fill(~grid.fluid_mask, 0.0)
     x, y = pad(a, (0, 0, 1, 1)), pad(a, (1, 1))
     return (
@@ -142,14 +154,16 @@ class _Level:
         y = self.ky * pad(p, (1, 1)).diff(dim=-1)
         return -(x.diff(dim=-2) + y.diff(dim=-1)) * self.mask
 
-    def build(self, dx: float, dy: float, depth: int = 0) -> None:
+    def build(self, dx: float, dy: float, nu: int = 1) -> None:
         nx, ny = self.mask.shape
+        self.nu = nu
+        if nx * ny <= 256:
+            self._factor_coarse()
+            return
         # Semi-coarsen only in the stiff direction for slender channels.
         sx = 2 if nx % 2 == 0 and nx >= 4 and dx <= 2 * dy else 1
         sy = 2 if ny % 2 == 0 and ny >= 4 and dy <= 2 * dx else 1
-        if depth == 2 or sx * sy == 1:
-            if depth and nx * ny <= 1024:
-                self._factor_coarse()
+        if sx * sy == 1:
             return
         self.smooth = (2 / 3) * self.inv_diag * self.mask
         self.px = _interpolation(nx, self.kx) if sx == 2 else None
@@ -160,7 +174,7 @@ class _Level:
         ky = self.ky[..., :, ::sy].unflatten(-2, (mx, sx)).mean(-2) / sy**2
         mask = self.mask.reshape(mx, sx, my, sy).any((1, 3))
         self.coarse = _Level(kx, ky, mask)
-        self.coarse.build(dx * sx, dy * sy, depth + 1)
+        self.coarse.build(dx * sx, dy * sy, nu)
         # Normalize interpolation on the support of the coarse fluid, then
         # use its exact transpose (times a positive cell-volume factor).
         self.scale = self.mask / self._prolong(mask.to(kx)).clamp_min(1e-8)
@@ -221,34 +235,156 @@ class _Level:
             return rhs * self.inv_diag
         # Pre/post weighted Jacobi are transposes in the symmetric V-cycle.
         z = self.smooth * rhs
+        for _ in range(1, self.nu):
+            z = z + self.smooth * (rhs - self.action(z))
         restricted = self.restrict_scale * (rhs - self.action(z))
         if self.px is not None:
             restricted = self.px.T @ restricted
         if self.py is not None:
             restricted = restricted @ self.py
         z = z + self.scale * self._prolong(self.coarse.cycle(restricted))
-        return z + self.smooth * (rhs - self.action(z))
+        for _ in range(self.nu):
+            z = z + self.smooth * (rhs - self.action(z))
+        return z
 
 
-_uniform_levels: WeakKeyDictionary[MaskedMACGrid, _Level] = WeakKeyDictionary()
+_uniform_levels: WeakKeyDictionary[MaskedMACGrid, dict[int, _Level]] = WeakKeyDictionary()
 
 
-def _uniform_level(grid: MaskedMACGrid) -> _Level:
+def _uniform_level(grid: MaskedMACGrid, nu: int) -> tuple[_Level, bool]:
     """Reuse the unit-coefficient cycle while its grid remains alive."""
-    level = _uniform_levels.get(grid)
+    cache = _uniform_levels.setdefault(grid, {})
+    level = cache.get(nu)
+    built = level is None
     if level is None:
         ones = torch.ones_like(grid.fluid_mask, dtype=torch.float64)
         ax, ay = _face_weights(ones, grid)
         level = _Level(ax / grid.dx**2, ay / grid.dy**2, grid.fluid_mask)
-        level.build(grid.dx, grid.dy)
+        level.build(grid.dx, grid.dy, nu)
         # Semi-coarsening may leave a rectangle too large for a dense inverse.
         bottom = level
         while bottom.coarse is not None:
             bottom = bottom.coarse
-        if bottom is not level and bottom.mask.numel() > 1024 and grid.fluid_mask.all():
+        if bottom.mask.numel() > 256 and grid.fluid_mask.all():
             bottom._factor_separable()
-        _uniform_levels[grid] = level
-    return level
+        cache[nu] = level
+    return level, built
+
+
+@dataclass(frozen=True, eq=False)
+class ProjectionPlan:
+    """Coefficient snapshot for one fixed-alpha trial, including its adjoints.
+
+    The hierarchy has no autograd history. Each use connects the cached face
+    coefficients directly to the original alpha, even after checkpoint replay.
+    A new trial (including a line search) must prepare its own plan.
+    """
+
+    _solver: MaskedEllipticSCF
+    _source: Tensor | float | None
+    _version: int | None
+    _weights: MAC
+    _level: _Level
+    _precond: _Level
+
+    @property
+    def level_shapes(self) -> tuple[tuple[int, int], ...]:
+        level, shapes = self._precond, []
+        while level is not None:
+            shapes.append(tuple(level.mask.shape))
+            level = level.coarse
+        return tuple(shapes)
+
+    def face_weights(self) -> MAC:
+        """Differentiable, read-only pressure weights, doubled on outlets."""
+        a = self._source
+        if isinstance(a, Tensor):
+            if self._version is not None and a._version != self._version:
+                raise ValueError("alpha changed in place. Prepare a new projection plan.")
+            if a.requires_grad and torch.is_grad_enabled():
+                return _PlanWeights.apply(a, self)
+        return self._weights
+
+
+class _PlanWeights(torch.autograd.Function):
+    """Pull back cached arithmetic or harmonic face means onto cell alpha."""
+
+    @staticmethod
+    def forward(ctx, alpha, plan):
+        ctx.plan = plan
+        ctx.save_for_backward(alpha)
+        # A fresh view per use keeps grad_fn off the shared coefficient storage.
+        return tuple(w.view_as(w) for w in plan._weights)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dx, dy):
+        (a,) = ctx.saved_tensors
+        plan = ctx.plan
+        grid = plan._solver.grid
+        harmonic = plan._solver.face_average == "harmonic"
+        grads = []
+        for d, w, interior, outlet in zip((dx, dy), plan._weights, grid.interior, grid.outlet):
+            if harmonic:
+                d = d * w.square() / (1 + 3 * outlet)
+            grads.append(d * (0.5 * interior + 2 * outlet))
+        x, y = grads
+        da = (x[..., 1:, :] + x[..., :-1, :] + y[..., 1:] + y[..., :-1]) * grid.fluid_mask
+        if harmonic:
+            da = da / a.to(da).square()
+        return da.sum_to_size(a.shape).to(a), None
+
+
+def _cycle_buffers(level: _Level):
+    """Only these cycle tensors depend on the trial's coefficient values."""
+    while level is not None:
+        yield level.kx
+        yield level.ky
+        if level.inverse is not None:
+            yield level.inverse
+        elif level.coarse is None:
+            yield level.inv_diag
+        else:
+            yield level.smooth
+        level = level.coarse
+
+
+class _CudaBlock:
+    """Capture a PCG block into private scratch space on the solver's device.
+
+    Grid topology, interpolation and mask scales are static. Coefficients,
+    coarse inverses and the full PCG state are copied in for each new solve.
+    No saved autograd outputs may alias the graph's overwritten scratch space.
+    """
+
+    def __init__(self, solver, level, precond, steps, state):
+        device = solver.grid.device
+        stream = torch.cuda.Stream(device=device)
+        stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(stream):
+            self.inputs = tuple(x.clone() for x in state)
+            # Uniform preconditioning is grid-only and can be shared as-is.
+            self.level = deepcopy(level)
+            self.precond = self.level if precond is level else precond
+            args = self.level, self.precond, steps, self.inputs
+            solver._block(*args)  # warm the side stream, including cuBLAS
+            self.graph = torch.cuda.CUDAGraph()
+            self.graph.capture_begin()
+            try:
+                self.outputs = solver._block(*args)
+            finally:
+                self.graph.capture_end()
+        torch.cuda.current_stream(device).wait_stream(stream)
+
+    def load(self, level):
+        for dest, source in zip(_cycle_buffers(self.level), _cycle_buffers(level), strict=True):
+            dest.copy_(source)
+
+    def run(self, state):
+        for dest, source in zip(self.inputs, state):
+            dest.copy_(source)
+        self.graph.replay()
+        return self.outputs
 
 
 class MaskedEllipticSCF:
@@ -260,20 +396,108 @@ class MaskedEllipticSCF:
         *,
         max_iter: int | None = None,
         preconditioner: Literal["jacobi", "multigrid"] = "jacobi",
+        check_interval: int = 8,
+        nu: int = 1,
+        face_average: Literal["arithmetic", "harmonic"] = "arithmetic",
+        profile: bool = False,
+        cuda_graphs: bool = False,
     ):
         self.grid = grid
         if preconditioner not in ("jacobi", "multigrid"):
             raise ValueError("Expected 'jacobi' or 'multigrid' preconditioner")
         self.preconditioner = preconditioner
-        self.last_iters = self.last_refinement_iters = 0
+        if face_average not in ("arithmetic", "harmonic"):
+            raise ValueError("Expected 'arithmetic' or 'harmonic' face averaging")
+        if not all(isinstance(v, int) and v > 0 for v in (nu, check_interval)):
+            raise ValueError("nu and check_interval must be positive integers")
+        self.face_average = face_average
+        self.nu, self.check_interval = nu, check_interval
+        self.profile = profile
+        self.cuda_graphs = cuda_graphs and grid.device.type == "cuda"
+        self._graphs: dict[tuple, _CudaBlock] = {}
+        self.reset_timings()
+        self.last_iters = self.last_refinement_iters = self.last_adjoint_iters = 0
         self.max_iter = max_iter if max_iter is not None else max(64, 2 * grid.nx * grid.ny)
         if self.max_iter < 1:
             raise ValueError("max_iter must be positive")
+
+    def reset_timings(self) -> None:
+        self.timings = dict(
+            mg_setup_ms=0.0, primary_pcg_ms=0.0, refinement_ms=0.0, adjoint_pcg_ms=0.0
+        )
+        self.setup_count = self.mg_setup_count = self.graph_replays = 0
+
+    @contextmanager
+    def _timer(self, name):
+        """Opt-in synchronized wall time. Never synchronize here in production."""
+        if not self.profile:
+            yield
+            return
+        gpu = self.grid.device.type == "cuda"
+        if gpu:
+            torch.cuda.synchronize(self.grid.device)
+        start = perf_counter()
+        yield
+        if gpu:
+            torch.cuda.synchronize(self.grid.device)
+        self.timings[name] += (perf_counter() - start) * 1000
+
+    @torch.no_grad()
+    def prepare(self, alpha: Tensor | float | None = None) -> ProjectionPlan:
+        """Build once per fixed coefficient. A scalar shares the unit MG cycle."""
+        grid = self.grid
+        with self._timer("mg_setup_ms"):
+            a = torch.as_tensor(
+                1.0 if alpha is None else alpha, dtype=torch.float64, device=grid.device
+            )
+            if alpha is not None and not (torch.isfinite(a) & (a > 0)).all():
+                raise ValueError("alpha must be finite and strictly positive")
+            uniform = a.ndim == 0 or a.shape[-2:] == (1, 1)
+            cells = a.expand(*a.shape[:-2], grid.nx, grid.ny)
+            ax, ay = _face_weights(cells, grid, self.face_average == "harmonic")
+            level = _Level(ax / grid.dx**2, ay / grid.dy**2, grid.fluid_mask)
+            precond = level
+            self.setup_count += 1
+            if self.preconditioner == "multigrid":
+                if uniform:
+                    # A spatially constant positive factor cancels in PCG.
+                    precond, built = _uniform_level(grid, self.nu)
+                    self.mg_setup_count += int(built)
+                else:
+                    level.build(grid.dx, grid.dy, self.nu)
+                    self.mg_setup_count += 1
+            version = None
+            if isinstance(alpha, Tensor) and not alpha.is_inference():
+                version = alpha._version
+            return ProjectionPlan(self, alpha, version, (ax, ay), level, precond)
 
     def _gauge(self, p: Tensor) -> Tensor:
         for region in self.grid.closed_regions:
             p = p - region * (_dot(p, region) / region.sum())
         return p
+
+    def _block(self, level: _Level, precond: _Level, steps: int, state):
+        """PCG recurrence with all per-sample stopping decisions on device."""
+        pressure, residual, direction, rz, active, target = state
+        flags = []
+        for _ in range(steps):
+            ad = level.action(direction)
+            # A zero RHS or an already converged sample may have rz = d.Ad = 0.
+            # Mask before division so even the unselected branch stays finite.
+            step = torch.where(active, rz, 0.0) / torch.where(active, _dot(direction, ad), 1.0)
+            pressure = pressure + step * direction
+            residual = self._gauge(residual - step * ad)
+            active = active & (residual.abs().amax(_SPATIAL, True) > target)
+            flags.append(active)
+            z = precond.cycle(residual)
+            new_rz = _dot(residual, z)
+            beta = torch.where(active, new_rz, 0.0) / torch.where(active, rz, 1.0)
+            direction = z + beta * direction
+            rz = new_rz
+        # Active sets decrease monotonically. Their sum over steps records
+        # the exact final iteration, irrespective of padding in the last block.
+        count = torch.stack(flags).flatten(1).any(1).sum()
+        return (pressure, residual, direction, rz, active, target), count
 
     def _pcg(
         self, rhs: Tensor, level: _Level, precond: _Level, p_init: Tensor | None = None
@@ -286,25 +510,55 @@ class MaskedEllipticSCF:
         if p_init is not None:
             pressure = self._gauge(p_init.double().masked_fill(~grid.fluid_mask, 0.0))
             residual = self._gauge(residual - level.action(pressure))
-        direction = precond.cycle(residual)
-        rz = _dot(residual, direction)
-        for iteration in range(self.max_iter + 1):
-            active = residual.abs().amax(_SPATIAL, True) > target
-            if not active.any():
-                if not residual.isfinite().all():
-                    raise RuntimeError("Non-finite residual in pressure solve")
-                return self._gauge(pressure), iteration
-            if iteration == self.max_iter:
-                break
-            ad = level.action(direction)
-            step = torch.where(active, rz / _dot(direction, ad), 0.0)
-            pressure = pressure + step * direction
-            residual = self._gauge(residual - step * ad)
-            z = precond.cycle(residual)
-            new_rz = _dot(residual, z)
-            direction = z + torch.where(active, new_rz / rz, 0.0) * direction
-            rz = new_rz
-        raise RuntimeError(f"PCG failed to converge in {self.max_iter} iterations")
+        active = residual.abs().amax(_SPATIAL, True) > target
+        iteration = 0
+        if active.any():
+            direction = precond.cycle(residual)
+            state = (pressure, residual, direction, _dot(residual, direction), active, target)
+            block = None
+            if self.cuda_graphs and self.max_iter >= self.check_interval:
+                stream = torch.cuda.current_stream(grid.device)
+                key = (
+                    stream.cuda_stream,
+                    residual.shape,
+                    level.kx.shape,
+                    level is precond,
+                    self.preconditioner,
+                    self.nu,
+                    self.check_interval,
+                )
+                try:
+                    block = self._graphs.get(key)
+                    if block is None:
+                        block = _CudaBlock(self, level, precond, self.check_interval, state)
+                        self._graphs[key] = block
+                    else:
+                        block.load(level)
+                except RuntimeError as error:
+                    warnings.warn(
+                        f"CUDA capture unavailable, using eager PCG: {error}", stacklevel=2
+                    )
+                    self.cuda_graphs = False
+                    block = None
+            for start in range(0, self.max_iter, self.check_interval):
+                steps = min(self.check_interval, self.max_iter - start)
+                if block is not None and steps == self.check_interval:
+                    state, count = block.run(state)
+                    self.graph_replays += 1
+                else:
+                    state, count = self._block(level, precond, steps, state)
+                remaining = int(count)
+                if remaining < steps:
+                    iteration = start + remaining + 1
+                    pressure, residual = state[:2]
+                    if block is not None:
+                        pressure = pressure.clone()
+                    break
+            else:
+                raise RuntimeError(f"PCG failed to converge in {self.max_iter} iterations")
+        if not residual.isfinite().all():
+            raise RuntimeError("Non-finite residual in pressure solve")
+        return self._gauge(pressure), iteration
 
     def project(
         self,
@@ -312,6 +566,8 @@ class MaskedEllipticSCF:
         bc_flux: MAC | None = None,
         alpha: Tensor | float | None = None,
         p_init: Tensor | None = None,
+        *,
+        plan: ProjectionPlan | None = None,
     ) -> tuple[MAC, Tensor]:
         """Return projected MAC velocity and pressure impulse.
 
@@ -320,6 +576,8 @@ class MaskedEllipticSCF:
         scalar alpha. Closed regions require balanced prescribed normal flux.
         p_init is an optional impulse guess. The implicit derivative does not
         depend on this guess, so gradients never cross the warm-start history.
+        Pass plan=prepare(alpha) to reuse coefficients. With a plan, alpha can
+        be omitted or must be the original tensor (including its version).
         """
         grid = self.grid
         x, y = velocity
@@ -345,10 +603,19 @@ class MaskedEllipticSCF:
             scale = source.abs().sum(_SPATIAL)
             if (imbalance > 8 * torch.finfo(x.dtype).eps * scale).any():
                 raise ValueError("Unbalanced prescribed flux in a closed fluid region")
-        a = torch.as_tensor(1.0 if alpha is None else alpha, dtype=x.dtype, device=x.device)
-        if not (torch.isfinite(a) & (a > 0)).all():
-            raise ValueError("alpha must be finite and strictly positive")
-        weights = _face_weights(a.expand(*batch, grid.nx, grid.ny), grid)
+        if plan is None:
+            plan = self.prepare(alpha)
+        elif plan._solver is not self:
+            raise ValueError("Projection plan belongs to another solver")
+        elif alpha is not None and alpha is not plan._source:
+            if (
+                isinstance(alpha, Tensor)
+                or isinstance(plan._source, Tensor)
+                or alpha != plan._source
+            ):
+                raise ValueError("Projection plan was prepared for a different alpha")
+        weights = plan.face_weights()
+        batch = torch.broadcast_shapes(batch, weights[0].shape[:-2])
         if p_init is not None:
             p_init = p_init.detach().to(grid.device).expand(*batch, grid.nx, grid.ny)
         ux, uy, p = _SternheimerMaskedProjection.apply(
@@ -357,7 +624,7 @@ class MaskedEllipticSCF:
             *weights,
             self,
             p_init,
-            a.ndim == 0 or a.shape[-2:] == (1, 1),
+            plan,
         )
         return (ux, uy), p
 
@@ -368,32 +635,25 @@ class _SternheimerMaskedProjection(torch.autograd.Function):
     """Save the fixed point and coefficients only, independent of iteration count."""
 
     @staticmethod
-    def forward(ctx, x, y, ax, ay, solver, p_init, uniform):
+    def forward(ctx, x, y, ax, ay, solver, p_init, plan):
         grid = solver.grid
         # Double accumulation limits cancellation in the Laplacian and reductions.
-        weights = (ax.double(), ay.double())
-
-        level = _Level(weights[0] / grid.dx**2, weights[1] / grid.dy**2, grid.fluid_mask)
-        precond = level
-        if solver.preconditioner == "multigrid":
-            # A spatially constant positive factor cancels in PCG. Its actual
-            # value is still used in the action and both implicit derivatives.
-            if uniform:
-                precond = _uniform_level(grid)
-            else:
-                level.build(grid.dx, grid.dy)
+        weights = ax, ay
+        level, precond = plan._level, plan._precond
 
         def correct(u, v, guess=None):
             dp, count = solver._pcg(-grid.divergence((u, v)), level, precond, guess)
             gx, gy = _ungated_gradient(dp, grid)
             return u - weights[0] * gx, v - weights[1] * gy, dp, count
 
-        u, v, p, solver.last_iters = correct(x.double(), y.double(), p_init)
+        with solver._timer("primary_pcg_ms"):
+            u, v, p, solver.last_iters = correct(x.double(), y.double(), p_init)
         solver.last_refinement_iters = 0
         if x.dtype == torch.float32 or max(grid.nx, grid.ny) > 16:
             # Correct the residual in flux space, before folding dp into p.
-            u, v, dp, solver.last_refinement_iters = correct(u.to(x).double(), v.to(y).double())
-            p = p + dp
+            with solver._timer("refinement_ms"):
+                u, v, dp, solver.last_refinement_iters = correct(u.to(x).double(), v.to(y).double())
+                p = p + dp
         ctx.solver = solver
         ctx.level = level
         ctx.precond = precond
@@ -410,8 +670,9 @@ class _SternheimerMaskedProjection(torch.autograd.Function):
         grid = solver.grid
         # For output cotangents (h,q), A lambda = q + D (weights * h).
         rhs = q.double() + grid.divergence((ax * hx, ay * hy))
-        adjoint, _ = solver._pcg(rhs, ctx.level, ctx.precond)
+        with solver._timer("adjoint_pcg_ms"):
+            adjoint, solver.last_adjoint_iters = solver._pcg(rhs, ctx.level, ctx.precond)
         gx, gy = _ungated_gradient(adjoint, grid)
         dx, dy = hx + gx, hy + gy
         px, py = _ungated_gradient(p, grid)
-        return dx.to(hx), dy.to(hy), (-dx * px).to(hx), (-dy * py).to(hy), None, None, None
+        return dx.to(hx), dy.to(hy), -dx * px, -dy * py, None, None, None

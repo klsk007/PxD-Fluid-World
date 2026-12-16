@@ -23,7 +23,13 @@ from .geometry import (
 from .oracle_ns2d import NS2DConfig, NS2DOracle
 
 if TYPE_CHECKING:
-    from .world_model import PxDFluidWorldModel, PxDFluidWorldModelV4, UnconstrainedFluidBaselineV4
+    from .world_model import (
+        PxDFluidWorldModel,
+        PxDFluidWorldModelV4,
+        UnconstrainedFluidBaselineV4,
+        PxDFluidWorldModelV5,
+        UnconstrainedFluidBaselineV5,
+    )
 
 
 def differentiable_obstacle_alpha(
@@ -119,7 +125,7 @@ def obstacle_rollout(
         if u.shape != ax.shape or v.shape != ay.shape:
             raise ValueError("expected an initial MAC state matching alpha")
         u, v = u.to(alpha), v.to(alpha)
-    oracle = NS2DOracle()
+    oracle = NS2DOracle(NS2DConfig(advection_scheme="legacy"))
     solver = MaskedEllipticSCF(grid, preconditioner="multigrid")
     us, vs, pressures = [], [], []
     for _ in range(steps):
@@ -205,10 +211,13 @@ def sample_sharp_nontwin_observations(
     seed: int,
     *,
     reference_factor: int | None = None,
+    advection_scheme: Literal["legacy", "muscl", "upwind"] = "muscl",
+    projection_only: bool = False,
 ) -> SharpObservations:
     """Take steps fine RK2 steps from projected inflow, sampling after each full interval.
 
     Sensor data come directly from the sharp grid before any spatial restriction.
+    For the projection-only control, take one sample at t=0 with no dynamics.
     By default the reference is 64² on 128²/256² grids, half-size on small grids.
     """
     if steps < 1 or sample_every < 1 or steps % sample_every or cond.shape != (6,):
@@ -227,10 +236,17 @@ def sample_sharp_nontwin_observations(
         ):
             raise ValueError("sharp truth probes must be in fluid")
     cond = cond.detach().to(fine_grid.device, torch.float64)
-    oracle = NS2DOracle(NS2DConfig(dt=fine_dt, preconditioner="multigrid"))
+    oracle = NS2DOracle(
+        NS2DConfig(dt=fine_dt, preconditioner="multigrid", advection_scheme=advection_scheme)
+    )
     initial = oracle.initial_state(cond, fine_grid)
-    trajectory = oracle.rollout(initial, cond, fine_grid, steps)
-    sampled = tuple(v[sample_every - 1 :: sample_every] for v in trajectory)
+    if projection_only:
+        if steps != sample_every:
+            raise ValueError("projection-only acquisition has one t=0 snapshot")
+        sampled = tuple(v.unsqueeze(0) for v in initial)
+    else:
+        trajectory = oracle.rollout(initial, cond, fine_grid, steps)
+        sampled = tuple(v[sample_every - 1 :: sample_every] for v in trajectory)
     clean = probes.sample(sampled, fine_grid)
     noise = torch.randn(
         clean.shape, dtype=clean.dtype, generator=torch.Generator().manual_seed(seed)
@@ -466,7 +482,7 @@ def invert_operating_conditions(
 def run_inversion_demo(seed: int = 0) -> dict[str, float | int]:
     """Recover two conditions after a change of inlet speed in a short tube rollout."""
     grid = make_tube_domain(8, 6)
-    oracle = NS2DOracle()
+    oracle = NS2DOracle(NS2DConfig(advection_scheme="legacy"))
     sensors = SparseSensorSpec(((2, 0), (3, 2), (5, 4), (6, 5)))
     speed, mu, dt, steps, noise = 1.1, 0.06, 0.04, 2, 0.001
     true_cond = condition_vector(*torch.tensor((speed, 1.0, mu), dtype=torch.float64), grid)
@@ -932,6 +948,149 @@ class LongHorizon4DVarConfig:
 
 
 @dataclass(frozen=True)
+class V5AssimilationConfig(LongHorizon4DVarConfig):
+    """Projected initialization, physical drag and block Gauss–Newton updates.
+
+    condition_lr damps the two-dimensional solve in log coordinates. The
+    observation Jacobian is refreshed every condition_interval trials. The
+    box limits specify the stable operating envelope for the chosen CFL.
+    Pixel directions progress from smooth coarse grids to individual cells.
+    fixed_init evaluates the chosen engine once with no optimizer updates.
+    """
+
+    alpha_min: float = 0.01
+    kappa_max: float = 1e5
+    power: float = 3.0
+    advection_scheme: Literal["muscl", "upwind"] = "muscl"
+    condition_lr: float = 0.7
+    condition_interval: int = 6
+    speed_bounds: tuple[float, float] = (0.5, 1.4)
+    mu_bounds: tuple[float, float] = (0.0004, 0.003)
+    geometry_scales: tuple[int, ...] = (4, 2, 1)
+    fixed_init: bool = False
+    projection_only: bool = False
+    cuda_graphs: bool = False
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.advection_scheme not in ("muscl", "upwind") or not all(
+            isfinite(x) and x > 0 for x in (self.kappa_max, self.power)
+        ):
+            raise ValueError("invalid transport or Brinkman parameters")
+        if not isinstance(self.condition_interval, int) or self.condition_interval < 1:
+            raise ValueError("condition_interval must be a positive integer")
+        for limits, value in (
+            (self.speed_bounds, self.initial_u_in),
+            (self.mu_bounds, self.initial_mu),
+        ):
+            if not 0 < limits[0] <= value <= limits[1] < float("inf"):
+                raise ValueError("initial conditions outside operating bounds")
+        scales = self.geometry_scales
+        if (
+            not scales
+            or scales[-1] != 1
+            or any(not isinstance(s, int) for s in scales)
+            or any(i <= j for i, j in zip(scales, scales[1:]))
+        ):
+            raise ValueError("geometry scales must decrease to one")
+        if self.projection_only and (
+            tuple(self.horizon_schedule) != (1,) or self.substeps != 1 or self.optimize_conditions
+        ):
+            raise ValueError("t=0 projection requires one snapshot and fixed conditions")
+
+
+def rollout_v5(
+    grid: MaskedMACGrid,
+    alpha: Tensor,
+    cond: Tensor,
+    horizon: int,
+    config: V5AssimilationConfig,
+    model: PxDFluidWorldModelV5 | UnconstrainedFluidBaselineV5 | None = None,
+    solver: MaskedEllipticSCF | None = None,
+) -> MAC:
+    """Return every substep, or just the initial frame for the elliptic control."""
+    from .oracle_ns2d import BrinkmanIMEXRK2
+
+    factory = BrinkmanIMEXRK2 if model is None else model.prepare
+    stepper = factory(
+        grid,
+        cond,
+        alpha,
+        config.dt / config.substeps,
+        alpha_min=config.alpha_min,
+        kappa_max=config.kappa_max,
+        power=config.power,
+        advection_scheme=config.advection_scheme,
+        solver=solver,
+    )
+    u, v = stepper.initial_state()
+    if config.projection_only:
+        return u.unsqueeze(-3), v.unsqueeze(-3)
+
+    def segment(x, y, count):
+        # The closure retains this trial's original alpha and its immutable
+        # operator plans. Checkpoint replay never reconstructs the hierarchy.
+        us, vs = [], []
+        for _ in range(count):
+            x, y = stepper.step((x, y))
+            us.append(x)
+            vs.append(y)
+        return torch.stack(us, -3), torch.stack(vs, -3)
+
+    size = config.checkpoint_steps or horizon
+    chunks = []
+    for start in range(0, horizon, size):
+        count = min(size, horizon - start) * config.substeps
+        if config.checkpoint_steps and torch.is_grad_enabled():
+            chunk = checkpoint(segment, u, v, count, use_reentrant=False)
+        else:
+            chunk = segment(u, v, count)
+        chunks.append(chunk)
+        u, v = (t.select(-3, -1) for t in chunk)
+    return tuple(torch.cat(parts, -3) for parts in zip(*chunks))
+
+
+def _multiscale_direction(grad, scales, progress):
+    # Retain Adam moments on the original unknowns. Constrain early directions
+    # to a piecewise bilinear subspace and release the fine modes in stages.
+    scale = scales[min(len(scales) - 1, int(len(scales) * progress))]
+    if scale == 1:
+        return grad
+    shape = tuple(max(1, n // scale) for n in grad.shape)
+    pooled = torch.nn.functional.adaptive_avg_pool2d(grad[None, None], shape)
+    return torch.nn.functional.interpolate(
+        pooled, size=grad.shape, mode="bilinear", align_corners=False
+    )[0, 0]
+
+
+@torch.no_grad()
+def _condition_update(logs, alpha, prediction, data, probes, grid, cfg, model, solver):
+    """Damped Gauss–Newton with two simultaneous forward differences.
+
+    Rescale columns before solving. Suppress poorly identified directions
+    with a residual-dependent diagonal shift and a log-space trust region.
+    """
+    eps = 0.002
+    shifted = (logs + eps * torch.eye(2, device=logs.device, dtype=logs.dtype)).exp()
+    cond = condition_vector(shifted[:, 0], 1.0, shifted[:, 1], grid)
+    full = rollout_v5(grid, alpha.expand(2, -1, -1), cond, len(data), cfg, model, solver)
+    pair = probes.sample(tuple(x[:, cfg.substeps - 1 :: cfg.substeps] for x in full), grid)
+    jac = ((pair - prediction) / eps).reshape(2, -1).T
+    residual = (prediction - data).flatten()
+    # Solve in coordinates scaled by the expected log increments. In
+    # particular a weak viscosity derivative need not share the speed step.
+    radius = logs.new_tensor([0.12, 0.35])
+    scaled = jac * radius
+    gram = scaled.T @ scaled
+    ridge = 0.02 * gram.diagonal() + 0.03 * residual.square().sum() + 1e-14
+    delta = torch.linalg.solve(gram + ridge.diag(), scaled.T @ residual)
+    logs.sub_(cfg.condition_lr * radius * delta.clamp(-1, 1))
+    limits = logs.new_tensor([cfg.speed_bounds, cfg.mu_bounds]).log()
+    logs.clamp_(limits[:, 0], limits[:, 1])
+    return grid.divergence(full).abs().amax()
+
+
+@dataclass(frozen=True)
 class LongHorizon4DVarResult:
     """Final iterate, MAC history at observation times and unpenalized probe MSE.
 
@@ -992,7 +1151,13 @@ def invert_long_horizon_vortex_4dvar(
     observations: Tensor,
     *,
     config: LongHorizon4DVarConfig | None = None,
-    model: PxDFluidWorldModelV4 | UnconstrainedFluidBaselineV4 | None = None,
+    model: (
+        PxDFluidWorldModelV4
+        | UnconstrainedFluidBaselineV4
+        | PxDFluidWorldModelV5
+        | UnconstrainedFluidBaselineV5
+        | None
+    ) = None,
 ) -> LongHorizon4DVarResult:
     """Fit geometry and optionally log speed and viscosity from velocity probes.
 
@@ -1000,9 +1165,20 @@ def invert_long_horizon_vortex_4dvar(
     across stage transitions. The sole data term is velocity MSE. Pixel fits
     add TV, solid-fraction and annealed binarity penalties. As in tomography,
     a narrowing Gaussian smooths the optimizer gradient only. Network weights
-    remain fixed. With model=None, use the first-order Brinkman PDE stepper.
+    remain fixed. V5AssimilationConfig is the default for the PDE and V5
+    networks, using projected IMEX rollouts and Gauss–Newton condition updates.
+    Use LongHorizon4DVarConfig for legacy plug flow, a first-order PDE stepper
+    and joint Adam. V4 networks default to the legacy configuration.
     """
-    cfg = config or LongHorizon4DVarConfig()
+    from .world_model import PxDFluidWorldModelV4, PxDFluidWorldModelV5
+
+    legacy_model = isinstance(model, PxDFluidWorldModelV4)
+    cfg = config or (LongHorizon4DVarConfig() if legacy_model else V5AssimilationConfig())
+    v5 = isinstance(cfg, V5AssimilationConfig)
+    if legacy_model and v5:
+        raise ValueError("use LongHorizon4DVarConfig with a V4 network")
+    if isinstance(model, PxDFluidWorldModelV5) and not v5:
+        raise ValueError("use V5AssimilationConfig with a V5 network")
     if grid.name != "tube" or grid.profile is not None or not grid.fluid_mask.all():
         raise ValueError("expected a clear tube grid with uniform inflow")
     if (
@@ -1045,7 +1221,12 @@ def invert_long_horizon_vortex_4dvar(
     params = [raw.requires_grad_()]
     rates = [cfg.lr if freeform else cfg.geometry_lr]
     log_operating = data.new_tensor([cfg.initial_u_in, cfg.initial_mu]).log()
-    if cfg.optimize_conditions:
+    solver = None
+    if v5:
+        solver = MaskedEllipticSCF(
+            grid, preconditioner="multigrid", face_average="harmonic", cuda_graphs=cfg.cuda_graphs
+        )
+    elif cfg.optimize_conditions:
         params.append(log_operating.requires_grad_())
         rates.append(cfg.condition_lr)
     optimizer = torch.optim.Adam(
@@ -1054,12 +1235,14 @@ def invert_long_horizon_vortex_4dvar(
     horizons = [
         h for h, count in zip(cfg.horizon_schedule, cfg.stage_iterations) for _ in range(count)
     ]
+    if v5 and cfg.fixed_init:
+        horizons = []
     updates = len(horizons)
-    horizons.append(horizons[-1])
+    horizons.append(cfg.horizon_schedule[-1])
     losses = []
     peak = data.new_zeros(())
     for i, horizon in enumerate(horizons):
-        progress = i / updates
+        progress = i / max(updates, 1)
         optimizer.zero_grad(set_to_none=True)
         with torch.set_grad_enabled(i < updates):
             speed, mu = log_operating.exp().unbind()
@@ -1073,10 +1256,17 @@ def invert_long_horizon_vortex_4dvar(
                 alpha = differentiable_obstacle_alpha(
                     grid, *raw.unbind(), sharpness=sharpness, alpha_min=cfg.alpha_min
                 )
-            full = _rollout_4dvar(grid, alpha, cond, horizon, cfg, model)
+            if v5:
+                full = rollout_v5(grid, alpha, cond, horizon, cfg, model, solver)
+            else:
+                full = _rollout_4dvar(grid, alpha, cond, horizon, cfg, model)
             velocity = tuple(v[cfg.substeps - 1 :: cfg.substeps] for v in full)
-            loss = (probes.sample(velocity, grid) - data[:horizon]).square().mean()
-            objective = loss + _regularizer(pixels, cfg, progress) if freeform else loss
+            predicted = probes.sample(velocity, grid)
+            loss = (predicted - data[:horizon]).square().mean()
+            objective = loss
+            if freeform:
+                fluid = (pixels - cfg.alpha_min) / (1 - cfg.alpha_min) if v5 else pixels
+                objective = objective + _regularizer(fluid, cfg, progress)
         with torch.no_grad():
             peak = torch.maximum(peak, grid.divergence(full).abs().amax())
             losses.append(loss.detach())
@@ -1086,6 +1276,24 @@ def invert_long_horizon_vortex_4dvar(
             p.grad = grad
         if freeform and cfg.gradient_smoothing:
             raw.grad = _smooth_gradient(raw.grad, cfg.gradient_smoothing * (1 - progress) + 0.45)
+        if v5:
+            if freeform:
+                raw.grad = _multiscale_direction(raw.grad, cfg.geometry_scales, progress)
+            if cfg.optimize_conditions and (
+                (i + 1) % cfg.condition_interval == 0 or i + 1 == updates
+            ):
+                trial_peak = _condition_update(
+                    log_operating,
+                    alpha,
+                    predicted,
+                    data[:horizon],
+                    probes,
+                    grid,
+                    cfg,
+                    model,
+                    solver,
+                )
+                peak = torch.maximum(peak, trial_peak)
         for group, rate in zip(optimizer.param_groups, rates):
             group["lr"] = rate * (0.52 + 0.48 * cos(pi * progress))
         optimizer.step()
@@ -1096,9 +1304,15 @@ def invert_long_horizon_vortex_4dvar(
                 raw[:2].clamp_(raw[2], limits - raw[2])
     _sync(grid.device)
     seconds = perf_counter() - start
+    if v5:
+        from .oracle_ns2d import solid_mask
+
+        mask = solid_mask(alpha, cfg.alpha_min)
+    else:
+        mask = alpha < 0.5
     return LongHorizon4DVarResult(
         alpha=alpha,
-        mask=alpha < 0.5,
+        mask=mask,
         velocity=velocity,
         u_in=speed.item(),
         mu=mu.item(),

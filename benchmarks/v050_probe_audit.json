@@ -1,0 +1,272 @@
+{
+  "job": "328616",
+  "torch": "2.12.1+cpu",
+  "device": "cpu",
+  "description": "Central log-mu responses sampled at native probe sites. Field and wake deltas are absolute CPU vs GPU differences.",
+  "rows": [
+    {
+      "case": "disk",
+      "method": "Fixed-Init",
+      "probe_cosine": 0.09620466072406289,
+      "probe_norm_ratio": 0.14488259607000098,
+      "sharp_probe_tangent_rms": 0.011629621467005765,
+      "field_cosine_delta": 1.554312234475219e-14,
+      "field_ratio_delta": 8.43769498715119e-15,
+      "velocity_rmse_delta": 3.413583304912038e-11,
+      "vorticity_rmse_delta": 2.0947670487103665e-08
+    },
+    {
+      "case": "disk",
+      "method": "Fine PDE",
+      "probe_cosine": 0.6996018925583775,
+      "probe_norm_ratio": 0.6224417133957878,
+      "sharp_probe_tangent_rms": 0.011629621467005765,
+      "field_cosine_delta": 3.3306690738754696e-15,
+      "field_ratio_delta": 1.6653345369377348e-15,
+      "velocity_rmse_delta": 5.320075430539917e-10,
+      "vorticity_rmse_delta": 1.8342815766292375e-08
+    },
+    {
+      "case": "disk",
+      "method": "Coarse PDE",
+      "probe_cosine": 0.49155277664440933,
+      "probe_norm_ratio": 0.40907426390488716,
+      "sharp_probe_tangent_rms": 0.011629621467005765,
+      "field_cosine_delta": 2.4424906541753444e-15,
+      "field_ratio_delta": 8.881784197001252e-16,
+      "velocity_rmse_delta": 1.0875159280054891e-10,
+      "vorticity_rmse_delta": 6.330887925010131e-09
+    },
+    {
+      "case": "disk",
+      "method": "PxD JM",
+      "probe_cosine": 0.5758585282883703,
+      "probe_norm_ratio": 0.630782217297329,
+      "sharp_probe_tangent_rms": 0.011629621467005765,
+      "field_cosine_delta": 5.553400014290943e-07,
+      "field_ratio_delta": 4.90753094162244e-07,
+      "velocity_rmse_delta": 8.100122222270967e-10,
+      "vorticity_rmse_delta": 9.82816783512419e-09
+    },
+    {
+      "case": "disk",
+      "method": "PxD MSE",
+      "probe_cosine": 0.16317905459397428,
+      "probe_norm_ratio": 0.47476467213823104,
+      "sharp_probe_tangent_rms": 0.011629621467005765,
+      "field_cosine_delta": 4.8998862682836375e-06,
+      "field_ratio_delta": 2.4928696024106856e-06,
+      "velocity_rmse_delta": 6.243016702559001e-10,
+      "vorticity_rmse_delta": 2.0620809837446075e-08
+    },
+    {
+      "case": "disk",
+      "method": "No SCF",
+      "probe_cosine": 0.6052280892138147,
+      "probe_norm_ratio": 0.4818750414632383,
+      "sharp_probe_tangent_rms": 0.011629621467005765,
+      "field_cosine_delta": 3.4930836878555027e-07,
+      "field_ratio_delta": 2.8171119814679457e-07,
+      "velocity_rmse_delta": 2.357247607179258e-09,
+      "vorticity_rmse_delta": 3.4124626124842905e-08
+    },
+    {
+      "case": "bar",
+      "method": "Fixed-Init",
+      "probe_cosine": -0.08769939953817904,
+      "probe_norm_ratio": 0.1197877428881727,
+      "sharp_probe_tangent_rms": 0.014065961248006542,
+      "field_cosine_delta": 1.5543122344752192e-15,
+      "field_ratio_delta": 1.6653345369377348e-16,
+      "velocity_rmse_delta": 3.1309108083910075e-11,
+      "vorticity_rmse_delta": 2.091694262240651e-08
+    },
+    {
+      "case": "bar",
+      "method": "Fine PDE",
+      "probe_cosine": 0.9591977740131608,
+      "probe_norm_ratio": 0.5544449924066795,
+      "sharp_probe_tangent_rms": 0.014065961248006542,
+      "field_cosine_delta": 2.7755575615628914e-15,
+      "field_ratio_delta": 1.8096635301390052e-14,
+      "velocity_rmse_delta": 1.705605448543146e-10,
+      "vorticity_rmse_delta": 3.18416318312309e-09
+    },
+    {
+      "case": "bar",
+      "method": "Coarse PDE",
+      "probe_cosine": 0.7193958555291964,
+      "probe_norm_ratio": 0.3963992706776017,
+      "sharp_probe_tangent_rms": 0.014065961248006542,
+      "field_cosine_delta": 8.992806499463768e-15,
+      "field_ratio_delta": 3.2529534621517087e-14,
+      "velocity_rmse_delta": 4.6298720933479753e-10,
+      "vorticity_rmse_delta": 8.589960542870756e-08
+    },
+    {
+      "case": "bar",
+      "method": "PxD JM",
+      "probe_cosine": 0.6724394588524281,
+      "probe_norm_ratio": 0.6208583850144759,
+      "sharp_probe_tangent_rms": 0.014065961248006542,
+      "field_cosine_delta": 4.688646354500392e-07,
+      "field_ratio_delta": 1.8583089173018763e-06,
+      "velocity_rmse_delta": 6.614205580804389e-10,
+      "vorticity_rmse_delta": 7.690668435422765e-09
+    },
+    {
+      "case": "bar",
+      "method": "PxD MSE",
+      "probe_cosine": 0.4160059107683989,
+      "probe_norm_ratio": 0.7161491187581267,
+      "sharp_probe_tangent_rms": 0.014065961248006542,
+      "field_cosine_delta": 1.4781043302658503e-06,
+      "field_ratio_delta": 1.0723009324919985e-07,
+      "velocity_rmse_delta": 1.9372528355793284e-09,
+      "vorticity_rmse_delta": 2.628308511942734e-07
+    },
+    {
+      "case": "bar",
+      "method": "No SCF",
+      "probe_cosine": 0.8388963195513798,
+      "probe_norm_ratio": 0.7927194984949044,
+      "sharp_probe_tangent_rms": 0.014065961248006542,
+      "field_cosine_delta": 6.704696986492564e-08,
+      "field_ratio_delta": 3.9152604636161215e-07,
+      "velocity_rmse_delta": 9.583763227460906e-10,
+      "vorticity_rmse_delta": 4.462830904827797e-08
+    },
+    {
+      "case": "L",
+      "method": "Fixed-Init",
+      "probe_cosine": 0.07006558337608647,
+      "probe_norm_ratio": 0.2079581338013992,
+      "sharp_probe_tangent_rms": 0.008102254615634909,
+      "field_cosine_delta": 9.547918011776346e-15,
+      "field_ratio_delta": 4.440892098500626e-15,
+      "velocity_rmse_delta": 7.624553766127917e-12,
+      "vorticity_rmse_delta": 2.0797687017015676e-08
+    },
+    {
+      "case": "L",
+      "method": "Fine PDE",
+      "probe_cosine": 0.9828769650819286,
+      "probe_norm_ratio": 0.6826353233842568,
+      "sharp_probe_tangent_rms": 0.008102254615634909,
+      "field_cosine_delta": 3.3306690738754696e-16,
+      "field_ratio_delta": 1.9317880628477724e-14,
+      "velocity_rmse_delta": 1.4457059507866354e-10,
+      "vorticity_rmse_delta": 2.1883148626500315e-09
+    },
+    {
+      "case": "L",
+      "method": "Coarse PDE",
+      "probe_cosine": 0.9857364208841296,
+      "probe_norm_ratio": 0.43944423812485284,
+      "sharp_probe_tangent_rms": 0.008102254615634909,
+      "field_cosine_delta": 4.9960036108132044e-15,
+      "field_ratio_delta": 1.532107773982716e-14,
+      "velocity_rmse_delta": 5.870295707866013e-10,
+      "vorticity_rmse_delta": 3.962186834183257e-08
+    },
+    {
+      "case": "L",
+      "method": "PxD JM",
+      "probe_cosine": 0.8149410243464257,
+      "probe_norm_ratio": 0.8253960119665819,
+      "sharp_probe_tangent_rms": 0.008102254615634909,
+      "field_cosine_delta": 1.7424206560923139e-06,
+      "field_ratio_delta": 4.21012531726106e-06,
+      "velocity_rmse_delta": 1.3514103933132127e-09,
+      "vorticity_rmse_delta": 1.6631705057612578e-07
+    },
+    {
+      "case": "L",
+      "method": "PxD MSE",
+      "probe_cosine": 0.3995036559951838,
+      "probe_norm_ratio": 1.0884004171656438,
+      "sharp_probe_tangent_rms": 0.008102254615634909,
+      "field_cosine_delta": 3.646851091221315e-06,
+      "field_ratio_delta": 5.38848310971396e-07,
+      "velocity_rmse_delta": 1.932264036275111e-09,
+      "vorticity_rmse_delta": 6.315821143854095e-08
+    },
+    {
+      "case": "L",
+      "method": "No SCF",
+      "probe_cosine": 0.924508848246737,
+      "probe_norm_ratio": 1.0114164625107782,
+      "sharp_probe_tangent_rms": 0.008102254615634909,
+      "field_cosine_delta": 6.429664679563629e-07,
+      "field_ratio_delta": 7.554201591708498e-06,
+      "velocity_rmse_delta": 2.572126123201457e-10,
+      "vorticity_rmse_delta": 2.6813930076308168e-08
+    },
+    {
+      "case": "twins",
+      "method": "Fixed-Init",
+      "probe_cosine": -0.047376037822164305,
+      "probe_norm_ratio": 0.13258542440479484,
+      "sharp_probe_tangent_rms": 0.012708257766758518,
+      "field_cosine_delta": 1.8540724511240114e-14,
+      "field_ratio_delta": 2.7755575615628914e-15,
+      "velocity_rmse_delta": 9.77566638749039e-12,
+      "vorticity_rmse_delta": 1.712566710665442e-08
+    },
+    {
+      "case": "twins",
+      "method": "Fine PDE",
+      "probe_cosine": 0.987129424145543,
+      "probe_norm_ratio": 0.6927668573432526,
+      "sharp_probe_tangent_rms": 0.012708257766758518,
+      "field_cosine_delta": 4.440892098500626e-16,
+      "field_ratio_delta": 2.0761170560490427e-14,
+      "velocity_rmse_delta": 3.55560504650132e-10,
+      "vorticity_rmse_delta": 8.128146822272697e-09
+    },
+    {
+      "case": "twins",
+      "method": "Coarse PDE",
+      "probe_cosine": 0.9609467642988562,
+      "probe_norm_ratio": 0.45608883853315024,
+      "sharp_probe_tangent_rms": 0.012708257766758518,
+      "field_cosine_delta": 5.662137425588298e-15,
+      "field_ratio_delta": 6.439293542825908e-15,
+      "velocity_rmse_delta": 5.460012971261752e-10,
+      "vorticity_rmse_delta": 6.644894068319473e-08
+    },
+    {
+      "case": "twins",
+      "method": "PxD JM",
+      "probe_cosine": 0.9486541588498117,
+      "probe_norm_ratio": 0.7369155719233335,
+      "sharp_probe_tangent_rms": 0.012708257766758518,
+      "field_cosine_delta": 1.5900190386552993e-08,
+      "field_ratio_delta": 8.88811953925206e-07,
+      "velocity_rmse_delta": 1.46010180855638e-09,
+      "vorticity_rmse_delta": 7.755658815167266e-08
+    },
+    {
+      "case": "twins",
+      "method": "PxD MSE",
+      "probe_cosine": 0.6736724786795775,
+      "probe_norm_ratio": 0.48001752607153825,
+      "sharp_probe_tangent_rms": 0.012708257766758518,
+      "field_cosine_delta": 1.7440690461834052e-06,
+      "field_ratio_delta": 1.7009964861092186e-06,
+      "velocity_rmse_delta": 3.1700720867777754e-10,
+      "vorticity_rmse_delta": 8.48394853258938e-08
+    },
+    {
+      "case": "twins",
+      "method": "No SCF",
+      "probe_cosine": 0.8638817107604844,
+      "probe_norm_ratio": 0.526173514809657,
+      "sharp_probe_tangent_rms": 0.012708257766758518,
+      "field_cosine_delta": 1.83665146147316e-06,
+      "field_ratio_delta": 2.3912747598719974e-06,
+      "velocity_rmse_delta": 7.823184704214281e-10,
+      "vorticity_rmse_delta": 2.9652721611483912e-08
+    }
+  ]
+}
