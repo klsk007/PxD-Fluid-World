@@ -243,18 +243,18 @@ class _FourierBlock(nn.Module):
 class _ConditionedOperator(nn.Module):
     """Two-scale reduction with skip connections, or two full-resolution FNO layers."""
 
-    def __init__(self, channels: int, modes: int, fno: bool):
+    def __init__(self, channels: int, modes: int, fno: bool, input_channels: int = 8):
         super().__init__()
         if min(channels, modes) < 1:
             raise ValueError("channels and modes must be positive")
         self.fno = fno
         self.film = ConditionEncoder(channels)
         if fno:
-            self.lift = nn.Conv2d(8, channels, 1)
+            self.lift = nn.Conv2d(input_channels, channels, 1)
             self.layers = nn.ModuleList(_FourierBlock(channels, modes) for _ in range(2))
             self.decode = nn.Conv2d(channels, channels, 1)
         else:
-            self.lift = nn.Conv2d(8, channels, 3, padding=1)
+            self.lift = nn.Conv2d(input_channels, channels, 3, padding=1)
             self.down = nn.ModuleList(
                 nn.Conv2d(channels, channels, 3, stride=2, padding=1) for _ in range(2)
             )
@@ -277,7 +277,8 @@ class _ConditionedOperator(nn.Module):
         def activate(z: Tensor) -> Tensor:
             return F.silu(z * scale + shift)
 
-        h = activate(self.lift(inputs.to(dtype).reshape(-1, 8, grid.nx, grid.ny)))
+        features = inputs.to(dtype).reshape(-1, self.lift.in_channels, grid.nx, grid.ny)
+        h = activate(self.lift(features))
         if self.fno:
             for layer in self.layers:
                 h = activate(layer(h))
@@ -447,10 +448,25 @@ class PxDFluidWorldModelV2(nn.Module):
         return_pressure: bool = False,
     ) -> MAC | tuple[MAC, Tensor]:
         """Return post-step faces on axis -3, with XL history local to this rollout."""
+        return self._rollout(
+            u0_mac, cond, grid, steps, dt, return_pressure, **self._rollout_context(u0_mac, grid)
+        )
+
+    def _rollout(
+        self,
+        u0_mac: MAC,
+        cond: Tensor,
+        grid: MaskedMACGrid,
+        steps: int,
+        dt: float,
+        return_pressure: bool,
+        history: elliptic_scf.XLSCFState | None = None,
+        **context: Tensor,
+    ) -> MAC | tuple[MAC, Tensor]:
         if steps < 1:
             raise ValueError("rollout needs at least one step")
-        history = elliptic_scf.XLSCFState() if self._project else None
-        context = self._rollout_context(u0_mac, grid)
+        if history is None and self._project:
+            history = elliptic_scf.XLSCFState()
         states, pressures = [], []
         state = u0_mac
         for _ in range(steps):
@@ -818,3 +834,110 @@ class FNO2dFluidBaselineV3(PxDFluidWorldModelV3):
 
     _project = False
     _fno = True
+
+
+class PxDFluidWorldModelV4(PxDFluidWorldModelV2):
+    """FiLM U-Net with a spectral bottleneck and variable-permeability projection.
+
+    The cell field alpha = 1 / (1 + dt * drag) is both an input feature and
+    the coefficient in the momentum and pressure updates. Its spatial slopes
+    use cell units. Only static grid features are cached. Network weights may
+    be float32 with float64 MAC states, or use .double() for gradient checks.
+    """
+
+    def __init__(self, channels: int = 16, modes: int = 4, *, latent_channels: int | None = None):
+        nn.Module.__init__(self)
+        width = channels if latent_channels is None else latent_channels
+        self.operator = _ConditionedOperator(width, modes, fno=False, input_channels=12)
+
+    def step(
+        self,
+        u_mac: MAC,
+        cond: Tensor,
+        grid: MaskedMACGrid,
+        dt: float,
+        *,
+        alpha: Tensor,
+        xl_state: elliptic_scf.XLSCFState | None = None,
+        return_pressure: bool = False,
+    ) -> MAC | tuple[MAC, Tensor]:
+        """Advance a broadcastable batch, optionally returning physical pressure."""
+        if dt <= 0 or not math.isfinite(dt):
+            raise ValueError("dt must be finite and positive")
+        if cond.shape[-1:] != (6,) or not cond.isfinite().all() or (cond[..., 1:3] <= 0).any():
+            raise ValueError("expected six finite condition values with positive rho and mu")
+        if (
+            min(grid.nx, grid.ny) < 2
+            or alpha.shape[-2:] != (grid.nx, grid.ny)
+            or not alpha.is_floating_point()
+            or not ((alpha > 0) & (alpha <= 1)).all()
+        ):
+            raise ValueError("expected floating (..., nx, ny) alpha in (0, 1], nx and ny >= 2")
+        if return_pressure and not self._project:
+            raise ValueError("the unconstrained baseline has no pressure solve")
+
+        grid = grid.to(u_mac[0].device)
+        batch = torch.broadcast_shapes(u_mac[0].shape[:-2], cond.shape[:-1], alpha.shape[:-2])
+        cond = cond.to(u_mac[0]).expand(*batch, 6)
+        alpha = alpha.to(u_mac[0])
+        a = alpha.expand(*batch, grid.nx, grid.ny)
+        speed, rho, mu = cond[..., :3].unbind(-1)
+        flux = grid.boundary_flux(speed)
+        faces = grid.enforce_bc(u_mac, flux)
+        cells = mac_to_collocated(faces) * grid.fluid_mask
+        scale = speed.abs().clamp_min(1e-3)[..., None, None]
+        geometry = _geometry_channels(grid).to(cells).expand(*batch, -1, -1, -1)
+        medium = torch.stack((a, 1 - a, *torch.gradient(a, dim=(-2, -1))), dim=-3)
+        inputs = torch.cat((cells / scale.unsqueeze(-3), geometry, medium), dim=-3)
+        pred = self.operator(inputs, cond, grid)
+
+        # A local, CFL-limited transport prior plus a learned residual over dt.
+        nu = (mu / rho)[..., None, None] + self.sgs_viscosity(pred[..., 2, :, :], scale, grid)
+        rate = _transport_rate(faces, cells, nu * grid.fluid_mask, speed, grid)
+        cfl = (
+            faces[0].abs().amax((-2, -1), True) / grid.dx
+            + faces[1].abs().amax((-2, -1), True) / grid.dy
+            + 2 * nu.amax((-2, -1), True) * (grid.dx**-2 + grid.dy**-2)
+        )
+        gain = scale * (2 * dt * scale / min(grid.dx, grid.dy)).tanh()
+        delta = rate * (0.4 / cfl).clamp_max(dt).unsqueeze(-3)
+        delta = delta + gain.unsqueeze(-3) * pred[..., :2, :, :].tanh() * grid.fluid_mask
+        du, dv = collocated_to_mac(delta)
+        # Use the same arithmetic face averages as the elliptic operator.
+        ax, ay = collocated_to_mac(torch.stack((a, a), -3))
+        tentative = ax * (faces[0] + du), ay * (faces[1] + dv)
+        if not self._project:
+            return grid.enforce_bc(tentative, flux)
+
+        solver = MaskedEllipticSCF(grid, preconditioner="multigrid")
+        guess = xl_state.step_predict() if xl_state is not None else None
+        state, impulse = solver.project(tentative, flux, alpha=alpha, p_init=guess)
+        if xl_state is not None:
+            xl_state.update(impulse)
+        return (state, impulse * rho[..., None, None] / dt) if return_pressure else state
+
+    def forward(
+        self, u_mac: MAC, cond: Tensor, grid: MaskedMACGrid, dt: float, *, alpha: Tensor
+    ) -> MAC:
+        return self.step(u_mac, cond, grid, dt, alpha=alpha)
+
+    def rollout(
+        self,
+        u0_mac: MAC,
+        cond: Tensor,
+        grid: MaskedMACGrid,
+        steps: int,
+        dt: float,
+        *,
+        alpha: Tensor,
+        return_pressure: bool = False,
+        xl_state: elliptic_scf.XLSCFState | None = None,
+    ) -> MAC | tuple[MAC, Tensor]:
+        """Stack frames on axis -3. A fresh XL history is used unless supplied."""
+        return self._rollout(u0_mac, cond, grid, steps, dt, return_pressure, xl_state, alpha=alpha)
+
+
+class UnconstrainedFluidBaselineV4(PxDFluidWorldModelV4):
+    """Same network, permeability drag and face boundary data, without pressure projection."""
+
+    _project = False

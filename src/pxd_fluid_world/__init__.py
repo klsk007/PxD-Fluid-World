@@ -25,15 +25,21 @@ from .inverse_sensors import (
     FreeformTomographyConfig,
     FreeformTomographyResult,
     InversionResult,
+    LongHorizon4DVarConfig,
+    LongHorizon4DVarResult,
     ObstacleInversionResult,
+    PhysicalProbeSpec,
+    SharpObservations,
     SparseSensorSpec,
     benchmark_adjoint_vs_fd_gradient,
     differentiable_obstacle_alpha,
     freeform_obstacle_alpha,
     invert_freeform_obstacle_field,
     invert_hidden_obstacle,
+    invert_long_horizon_vortex_4dvar,
     invert_operating_conditions,
     obstacle_rollout,
+    sample_sharp_nontwin_observations,
 )
 from .oracle_ns2d import NS2DConfig, NS2DOracle
 from .world_model import (
@@ -45,12 +51,14 @@ from .world_model import (
     PxDFluidWorldModel,
     PxDFluidWorldModelV2,
     PxDFluidWorldModelV3,
+    PxDFluidWorldModelV4,
     UnconstrainedFluidBaseline,
     UnconstrainedFluidBaselineV2,
     UnconstrainedFluidBaselineV3,
+    UnconstrainedFluidBaselineV4,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "MAC",
@@ -64,20 +72,26 @@ __all__ = [
     "FreeformTomographyConfig",
     "FreeformTomographyResult",
     "InversionResult",
+    "LongHorizon4DVarConfig",
+    "LongHorizon4DVarResult",
     "MaskedEllipticSCF",
     "MaskedLatentAutoencoder",
     "MaskedMACGrid",
     "NS2DConfig",
     "NS2DOracle",
     "ObstacleInversionResult",
+    "PhysicalProbeSpec",
+    "SharpObservations",
     "PxDFluidWorldModel",
     "PxDFluidWorldModelV2",
     "PxDFluidWorldModelV3",
+    "PxDFluidWorldModelV4",
     "SparseSensorSpec",
     "SyntheticCFDBenchDataset",
     "UnconstrainedFluidBaseline",
     "UnconstrainedFluidBaselineV2",
     "UnconstrainedFluidBaselineV3",
+    "UnconstrainedFluidBaselineV4",
     "XLSCFState",
     "balance_mac_boundary_flux",
     "benchmark_adjoint_vs_fd_gradient",
@@ -89,6 +103,7 @@ __all__ = [
     "freeform_obstacle_alpha",
     "invert_freeform_obstacle_field",
     "invert_hidden_obstacle",
+    "invert_long_horizon_vortex_4dvar",
     "invert_operating_conditions",
     "mac_to_collocated",
     "make_cavity_domain",
@@ -96,4 +111,5 @@ __all__ = [
     "make_dam_domain",
     "make_tube_domain",
     "obstacle_rollout",
+    "sample_sharp_nontwin_observations",
 ]

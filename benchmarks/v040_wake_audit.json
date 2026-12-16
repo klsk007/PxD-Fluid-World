@@ -1,0 +1,232 @@
+{
+  "job": "328592",
+  "torch": "2.12.1+cpu",
+  "device": "cpu",
+  "description": "Forward replay from rounded GPU alpha fields. Check absolute differences from GPU RMSE at x >= 0.55 and score all frames at x >= 0.625.",
+  "tomography": [
+    {
+      "method": "freeform",
+      "parameterization": "pixels",
+      "sigma": 0.001,
+      "case": "L",
+      "velocity_abs_difference_at_055": 4.928380169244573e-10,
+      "velocity_rmse_at_0625": 0.019645980469189243,
+      "vorticity_abs_difference_at_055": 1.2591692222230222e-07,
+      "vorticity_rmse_at_0625": 1.788139752048697
+    },
+    {
+      "method": "freeform",
+      "parameterization": "pixels",
+      "sigma": 0.005,
+      "case": "L",
+      "velocity_abs_difference_at_055": 1.3450736809084152e-09,
+      "velocity_rmse_at_0625": 0.01957576180602397,
+      "vorticity_abs_difference_at_055": 1.8278166846741328e-07,
+      "vorticity_rmse_at_0625": 1.7953957679344192
+    },
+    {
+      "method": "freeform",
+      "parameterization": "pixels",
+      "sigma": 0.01,
+      "case": "L",
+      "velocity_abs_difference_at_055": 7.452112538164357e-11,
+      "velocity_rmse_at_0625": 0.019661940379047088,
+      "vorticity_abs_difference_at_055": 9.771078701703573e-08,
+      "vorticity_rmse_at_0625": 1.8079760247730632
+    },
+    {
+      "method": "freeform",
+      "parameterization": "pixels",
+      "sigma": 0.001,
+      "case": "twins",
+      "velocity_abs_difference_at_055": 3.3200542315370285e-10,
+      "velocity_rmse_at_0625": 0.01575126926809208,
+      "vorticity_abs_difference_at_055": 6.85620915596985e-08,
+      "vorticity_rmse_at_0625": 1.4574992472130825
+    },
+    {
+      "method": "freeform",
+      "parameterization": "pixels",
+      "sigma": 0.005,
+      "case": "twins",
+      "velocity_abs_difference_at_055": 4.171616073411766e-10,
+      "velocity_rmse_at_0625": 0.01572732255038995,
+      "vorticity_abs_difference_at_055": 1.8506350896174695e-08,
+      "vorticity_rmse_at_0625": 1.4586131964918316
+    },
+    {
+      "method": "freeform",
+      "parameterization": "pixels",
+      "sigma": 0.01,
+      "case": "twins",
+      "velocity_abs_difference_at_055": 2.400552916170806e-10,
+      "velocity_rmse_at_0625": 0.015727772713761915,
+      "vorticity_abs_difference_at_055": 1.4261429615025634e-07,
+      "vorticity_rmse_at_0625": 1.4616782548247067
+    }
+  ],
+  "vortex": [
+    {
+      "method": "single",
+      "parameterization": "disk",
+      "sigma": 0.002,
+      "case": "disk",
+      "velocity_abs_difference_at_055": 1.0560393809422308e-09,
+      "velocity_rmse_at_0625": 0.018218339624580537,
+      "vorticity_abs_difference_at_055": 1.2668250670699877e-08,
+      "vorticity_rmse_at_0625": 0.6659664442694672
+    },
+    {
+      "method": "progressive",
+      "parameterization": "disk",
+      "sigma": 0.002,
+      "case": "disk",
+      "velocity_abs_difference_at_055": 8.124957859290127e-10,
+      "velocity_rmse_at_0625": 0.015233337590401907,
+      "vorticity_abs_difference_at_055": 1.1731950300131189e-08,
+      "vorticity_rmse_at_0625": 0.6643793988196715
+    },
+    {
+      "method": "single",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "disk",
+      "velocity_abs_difference_at_055": 8.371839194110109e-10,
+      "velocity_rmse_at_0625": 0.02237218194453254,
+      "vorticity_abs_difference_at_055": 2.4663266096069947e-08,
+      "vorticity_rmse_at_0625": 0.7781661212476442
+    },
+    {
+      "method": "progressive",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "disk",
+      "velocity_abs_difference_at_055": 4.5839640555600525e-09,
+      "velocity_rmse_at_0625": 0.0176425829889651,
+      "vorticity_abs_difference_at_055": 2.126306948291301e-07,
+      "vorticity_rmse_at_0625": 0.7273887038918625
+    }
+  ],
+  "comparison": [
+    {
+      "method": "PDE",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "disk",
+      "velocity_abs_difference_at_055": 7.865654837527214e-10,
+      "velocity_rmse_at_0625": 0.005371116508967086,
+      "vorticity_abs_difference_at_055": 3.044036323562871e-07,
+      "vorticity_rmse_at_0625": 0.17245980782384407
+    },
+    {
+      "method": "PxD",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "disk",
+      "velocity_abs_difference_at_055": 6.189226875105702e-08,
+      "velocity_rmse_at_0625": 0.010991522107078818,
+      "vorticity_abs_difference_at_055": 8.743993546611595e-06,
+      "vorticity_rmse_at_0625": 0.2992696447158587
+    },
+    {
+      "method": "No SCF",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "disk",
+      "velocity_abs_difference_at_055": 9.092075579954229e-07,
+      "velocity_rmse_at_0625": 0.030281533917047923,
+      "vorticity_abs_difference_at_055": 1.6737144115097635e-05,
+      "vorticity_rmse_at_0625": 0.7336697636925226
+    },
+    {
+      "method": "PDE",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "bar",
+      "velocity_abs_difference_at_055": 3.144717194980551e-10,
+      "velocity_rmse_at_0625": 0.04588701972842487,
+      "vorticity_abs_difference_at_055": 8.410659502189333e-08,
+      "vorticity_rmse_at_0625": 2.7422878621893085
+    },
+    {
+      "method": "PxD",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "bar",
+      "velocity_abs_difference_at_055": 1.2879320500647218e-06,
+      "velocity_rmse_at_0625": 0.07115545191522987,
+      "vorticity_abs_difference_at_055": 4.325412114214444e-05,
+      "vorticity_rmse_at_0625": 4.19385786624349
+    },
+    {
+      "method": "No SCF",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "bar",
+      "velocity_abs_difference_at_055": 2.7109130555369454e-06,
+      "velocity_rmse_at_0625": 0.24369167918752488,
+      "vorticity_abs_difference_at_055": 6.296031978703098e-05,
+      "vorticity_rmse_at_0625": 5.616475374972255
+    },
+    {
+      "method": "PDE",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "L",
+      "velocity_abs_difference_at_055": 3.8635440680057087e-10,
+      "velocity_rmse_at_0625": 0.03172294641593544,
+      "vorticity_abs_difference_at_055": 5.183277940190578e-08,
+      "vorticity_rmse_at_0625": 0.6759036283586646
+    },
+    {
+      "method": "PxD",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "L",
+      "velocity_abs_difference_at_055": 1.2180495033431438e-07,
+      "velocity_rmse_at_0625": 0.0443611835491595,
+      "vorticity_abs_difference_at_055": 3.513879846650525e-06,
+      "vorticity_rmse_at_0625": 0.2946029035367411
+    },
+    {
+      "method": "No SCF",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "L",
+      "velocity_abs_difference_at_055": 3.229339822774513e-07,
+      "velocity_rmse_at_0625": 0.20663620073218286,
+      "vorticity_abs_difference_at_055": 0.00010133872782613906,
+      "vorticity_rmse_at_0625": 5.292173359693965
+    },
+    {
+      "method": "PDE",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "twins",
+      "velocity_abs_difference_at_055": 3.8706967492307953e-10,
+      "velocity_rmse_at_0625": 0.008275469318777932,
+      "vorticity_abs_difference_at_055": 1.803594917859641e-08,
+      "vorticity_rmse_at_0625": 0.32549746799427814
+    },
+    {
+      "method": "PxD",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "twins",
+      "velocity_abs_difference_at_055": 1.7603917206593378e-07,
+      "velocity_rmse_at_0625": 0.027585410768284805,
+      "vorticity_abs_difference_at_055": 5.325631326380531e-06,
+      "vorticity_rmse_at_0625": 0.774429491989239
+    },
+    {
+      "method": "No SCF",
+      "parameterization": "pixels",
+      "sigma": 0.002,
+      "case": "twins",
+      "velocity_abs_difference_at_055": 2.0025264606260418e-08,
+      "velocity_rmse_at_0625": 0.03331152092576216,
+      "vorticity_abs_difference_at_055": 3.649038905928492e-05,
+      "vorticity_rmse_at_0625": 0.7749536918525896
+    }
+  ]
+}

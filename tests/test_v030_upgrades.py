@@ -57,7 +57,7 @@ def test_trace_to_xl_rollout_public_api(builder):
 
 
 def test_full_gpu_partition_and_curriculum(report):
-    assert report["mode"] == "gpu" and report["version"] == fw.__version__ == "0.3.0"
+    assert report["mode"] == "gpu" and report["version"] == "0.3.0"
     assert report["environment"]["job"] and report["environment"]["threads"] == 8
     assert report["gpu_watch"]["samples"] > 3
     assert not report["gpu_watch"]["other_compute_pids"]

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import Tensor
+from torch.utils.checkpoint import checkpoint
 
 from .elliptic_scf import MaskedEllipticSCF
 from .geometry import (
@@ -19,10 +20,10 @@ from .geometry import (
     mac_to_collocated,
     make_tube_domain,
 )
-from .oracle_ns2d import NS2DOracle
+from .oracle_ns2d import NS2DConfig, NS2DOracle
 
 if TYPE_CHECKING:
-    from .world_model import PxDFluidWorldModel
+    from .world_model import PxDFluidWorldModel, PxDFluidWorldModelV4, UnconstrainedFluidBaselineV4
 
 
 def differentiable_obstacle_alpha(
@@ -65,16 +66,19 @@ def obstacle_rollout(
     alpha: Tensor | None = None,
     steps: int,
     dt: float,
-    u_in: float = 1.0,
-    nu: float = 0.002,
+    u_in: Tensor | float = 1.0,
+    nu: Tensor | float = 0.002,
     sharpness: float | None = None,
     alpha_min: float = 1e-3,
     return_pressure: bool = False,
+    initial_velocity: MAC | None = None,
 ) -> MAC | tuple[MAC, Tensor]:
     """Transient channel flow after introducing porous obstacles in plug flow.
 
     Supply (..., 3) cylinder parameters or (..., nx, ny) cell permeabilities
     on a uniform tube. Optional pressure is impulse / dt at unit density.
+    Tensor-valued scalars preserve operating-condition gradients. Pass the
+    previous segment's last MAC state to continue without resetting to plug flow.
     One step uses explicit upwind momentum, implicit Brinkman drag and a
     variable-coefficient pressure solve. The drag factor 1/(1 + dt * kappa)
     multiplies *both* the provisional momentum and the pressure gradient.
@@ -82,7 +86,7 @@ def obstacle_rollout(
     """
     if grid.name != "tube" or grid.profile is not None or not grid.fluid_mask.all():
         raise ValueError("expected a clear tube grid with uniform inflow")
-    if steps < 1 or not all(isfinite(v) and v > 0 for v in (dt, u_in, nu)):
+    if steps < 1 or not isfinite(dt) or dt <= 0:
         raise ValueError("expected steps >= 1 and positive dt, u_in, nu")
     if (alpha is None) == (geometry is None):
         raise ValueError("supply either geometry or alpha")
@@ -100,10 +104,21 @@ def obstacle_rollout(
         raise ValueError("expected (..., nx, ny) floating-point permeability in (0, 1]")
     alpha = alpha.to(grid.device)
     ax, ay = collocated_to_mac(torch.stack((alpha, alpha), -3))
-    speed = alpha.new_tensor(u_in)
-    viscosity = alpha.new_tensor(nu)
+    speed = torch.as_tensor(u_in, dtype=alpha.dtype, device=grid.device)
+    viscosity = torch.as_tensor(nu, dtype=alpha.dtype, device=grid.device)
+    if speed.ndim or viscosity.ndim:
+        raise ValueError("expected scalar u_in and nu")
+    operating = torch.stack((speed, viscosity))
+    if not (operating.isfinite() & (operating > 0)).all():
+        raise ValueError("expected finite positive u_in and nu")
     flux = grid.boundary_flux(speed)
-    u, v = torch.full_like(ax, u_in), torch.zeros_like(ay)
+    if initial_velocity is None:
+        u, v = speed.expand_as(ax), torch.zeros_like(ay)
+    else:
+        u, v = initial_velocity
+        if u.shape != ax.shape or v.shape != ay.shape:
+            raise ValueError("expected an initial MAC state matching alpha")
+        u, v = u.to(alpha), v.to(alpha)
     oracle = NS2DOracle()
     solver = MaskedEllipticSCF(grid, preconditioner="multigrid")
     us, vs, pressures = [], [], []
@@ -117,6 +132,115 @@ def obstacle_rollout(
         vs.append(v)
     states = torch.stack(us, -3), torch.stack(vs, -3)
     return (states, torch.stack(pressures, -3)) if return_pressure else states
+
+
+@dataclass(frozen=True)
+class PhysicalProbeSpec:
+    """Fixed physical (x,y) sites. Interpolate each staggered component separately."""
+
+    locations: tuple[tuple[float, float], ...]
+
+    def __post_init__(self) -> None:
+        if not self.locations or any(
+            not (isfinite(x) and isfinite(y) and x >= 0 and y >= 0) for x, y in self.locations
+        ):
+            raise ValueError("expected finite, nonnegative physical probe positions")
+
+    def sample(self, velocity: MAC, grid: MaskedMACGrid) -> Tensor:
+        """Bilinear MAC readout (..., probes, 2), extending edge samples constantly."""
+        if any(x > grid.lx or y > grid.ly for x, y in self.locations):
+            raise ValueError("probe outside domain")
+        u, v = velocity
+        if u.shape[-2:] != (grid.nx + 1, grid.ny) or v.shape[-2:] != (grid.nx, grid.ny + 1):
+            raise ValueError("MAC field shape does not match probe grid")
+        xy = u.new_tensor(self.locations) / u.new_tensor((grid.dx, grid.dy))
+
+        def interpolate(field, offset):
+            pos = (xy - xy.new_tensor(offset)).clamp_min(0)
+            pos = torch.minimum(pos, pos.new_tensor(field.shape[-2:]) - 1)
+            lower = pos.long()
+            i, j = lower.unbind(1)
+            a, b = (pos - lower).unbind(1)
+            k = (i + 1).clamp_max(field.shape[-2] - 1)
+            upper = (j + 1).clamp_max(field.shape[-1] - 1)
+            return torch.lerp(
+                torch.lerp(field[..., i, j], field[..., k, j], a),
+                torch.lerp(field[..., i, upper], field[..., k, upper], a),
+                b,
+            )
+
+        return torch.stack((interpolate(u, (0, 0.5)), interpolate(v, (0.5, 0))), -1)
+
+
+def restrict_mac(velocity: MAC, factor: int) -> MAC:
+    """Conservative face restriction by averaging fine fluxes on each coarse face."""
+    u, v = velocity
+    if factor < 1 or v.shape[-2] % factor or u.shape[-1] % factor:
+        raise ValueError("restriction factor must divide both dimensions")
+    return (
+        u[..., ::factor, :].unflatten(-1, (-1, factor)).mean(-1),
+        v[..., :, ::factor].unflatten(-2, (-1, factor)).mean(-2),
+    )
+
+
+@dataclass(frozen=True)
+class SharpObservations:
+    """Only observations are inverse inputs. The remaining fields are for scoring."""
+
+    observations: Tensor
+    velocity: MAC
+    mask: Tensor
+    fine_mask: Tensor
+
+
+@torch.no_grad()
+def sample_sharp_nontwin_observations(
+    fine_grid: MaskedMACGrid,
+    cond: Tensor,
+    steps: int,
+    fine_dt: float,
+    sample_every: int,
+    probes: PhysicalProbeSpec,
+    noise_std: float,
+    seed: int,
+    *,
+    reference_factor: int | None = None,
+) -> SharpObservations:
+    """Take steps fine RK2 steps from projected inflow, sampling after each full interval.
+
+    Sensor data come directly from the sharp grid before any spatial restriction.
+    By default the reference is 64² on 128²/256² grids, half-size on small grids.
+    """
+    if steps < 1 or sample_every < 1 or steps % sample_every or cond.shape != (6,):
+        raise ValueError("expected whole sampling intervals and one condition vector")
+    if not isfinite(noise_std) or noise_std < 0:
+        raise ValueError("invalid noise standard deviation")
+    if reference_factor is None:
+        reference_factor = max(2, fine_grid.nx // 64)
+    if reference_factor < 1 or fine_grid.nx % reference_factor or fine_grid.ny % reference_factor:
+        raise ValueError("reference factor must divide the fine grid")
+    for x, y in probes.locations:
+        if (
+            x >= fine_grid.lx
+            or y >= fine_grid.ly
+            or not fine_grid.fluid_mask[int(x / fine_grid.dx), int(y / fine_grid.dy)]
+        ):
+            raise ValueError("sharp truth probes must be in fluid")
+    cond = cond.detach().to(fine_grid.device, torch.float64)
+    oracle = NS2DOracle(NS2DConfig(dt=fine_dt, preconditioner="multigrid"))
+    initial = oracle.initial_state(cond, fine_grid)
+    trajectory = oracle.rollout(initial, cond, fine_grid, steps)
+    sampled = tuple(v[sample_every - 1 :: sample_every] for v in trajectory)
+    clean = probes.sample(sampled, fine_grid)
+    noise = torch.randn(
+        clean.shape, dtype=clean.dtype, generator=torch.Generator().manual_seed(seed)
+    )
+    solid = ~fine_grid.fluid_mask
+    f = reference_factor
+    coverage = solid.double().reshape(fine_grid.nx // f, f, fine_grid.ny // f, f).mean((1, 3))
+    return SharpObservations(
+        clean + noise_std * noise.to(clean), restrict_mac(sampled, f), coverage >= 0.5, solid
+    )
 
 
 @dataclass(frozen=True)
@@ -449,7 +573,9 @@ def tomography_field(grid: MaskedMACGrid, alpha: Tensor, velocity: MAC) -> Tenso
     return torch.stack((alpha, u, v, curl))
 
 
-def _regularizer(alpha: Tensor, config: FreeformTomographyConfig, progress: float) -> Tensor:
+def _regularizer(
+    alpha: Tensor, config: FreeformTomographyConfig | LongHorizon4DVarConfig, progress: float
+) -> Tensor:
     # Forward differences with zero normal derivative on the final row and column.
     dx = torch.nn.functional.pad(alpha.diff(dim=-2), (0, 0, 0, 1))
     dy = torch.nn.functional.pad(alpha.diff(dim=-1), (0, 1))
@@ -717,3 +843,268 @@ def benchmark_adjoint_vs_fd_gradient(
             )
         )
     return rows
+
+
+@dataclass(frozen=True)
+class LongHorizon4DVarConfig:
+    """Unit-density assimilation from plug flow on nested observation prefixes.
+
+    dt is the observation interval. Each interval advances substeps times.
+    checkpoint_steps counts observation intervals (zero disables checkpointing).
+    iterations is either the number of updates per prefix or one count per stage.
+
+    initial_geometry selects a three-parameter disk fit. Otherwise fit pixel logits
+    from a uniform background or seed them with initial_blob, without tying pixels
+    to a shape thereafter. Both disks use physical (cx, cy, radius). upstream_limit
+    optionally restricts the search to x < limit. The interface and gradient
+    smoothing widths are in cells. For a blank pixel fit, pixel_factor repeats
+    each unknown over a square block of solver cells. Regularization and gradient
+    smoothing operate in pixels. The caller chooses a stable explicit step.
+    """
+
+    dt: float = 0.3 / 64
+    horizon_schedule: tuple[int, ...] = (10, 25, 50)
+    iterations: int | tuple[int, ...] = 8
+    checkpoint_steps: int = 5
+    substeps: int = 1
+    pixel_factor: int = 1
+    initial_geometry: tuple[float, float, float] | None = None
+    initial_blob: tuple[float, float, float] | None = None
+    upstream_limit: float | None = None
+    initial_u_in: float = 0.9
+    initial_mu: float = 0.0015
+    optimize_conditions: bool = True
+    alpha_min: float = 0.02
+    initial_logit: float = 4.0
+    interface_width: float = 0.45
+    lr: float = 0.8
+    condition_lr: float = 0.025
+    geometry_lr: float = 0.012
+    gradient_smoothing: float = 2.5
+    tv_weight: float = 0.01
+    sparse_weight: float = 0.001
+    binary_weight: float = 0.02
+    tv_epsilon: float = 0.001
+
+    @property
+    def stage_iterations(self) -> tuple[int, ...]:
+        if isinstance(self.iterations, int):
+            return (self.iterations,) * len(self.horizon_schedule)
+        return self.iterations
+
+    def __post_init__(self) -> None:
+        schedule, counts = self.horizon_schedule, self.stage_iterations
+        if (
+            not schedule
+            or len(schedule) != len(counts)
+            or any(not isinstance(n, int) or n < 1 for n in (*schedule, *counts, self.substeps))
+            or any(a >= b for a, b in zip(schedule, schedule[1:]))
+            or not isinstance(self.checkpoint_steps, int)
+            or self.checkpoint_steps < 0
+        ):
+            raise ValueError("expected increasing horizons, positive updates and valid step counts")
+        positive = (
+            self.dt,
+            self.initial_u_in,
+            self.initial_mu,
+            self.interface_width,
+            self.lr,
+            self.condition_lr,
+            self.geometry_lr,
+            self.tv_epsilon,
+        )
+        weights = (self.tv_weight, self.sparse_weight, self.binary_weight, self.gradient_smoothing)
+        if (
+            not all(isfinite(x) and x > 0 for x in positive)
+            or not all(isfinite(x) and x >= 0 for x in weights)
+            or not 0 < self.alpha_min < 1
+            or not isfinite(self.initial_logit)
+        ):
+            raise ValueError("invalid 4D-Var configuration")
+        if self.initial_geometry is not None and self.initial_blob is not None:
+            raise ValueError("choose parametric geometry or a free-form initialization")
+        if (
+            not isinstance(self.pixel_factor, int)
+            or self.pixel_factor < 1
+            or (self.pixel_factor > 1 and (self.initial_geometry or self.initial_blob))
+        ):
+            raise ValueError("pixel_factor must be positive and blocks require a blank pixel fit")
+
+
+@dataclass(frozen=True)
+class LongHorizon4DVarResult:
+    """Final iterate, MAC history at observation times and unpenalized probe MSE.
+
+    Histories include one final forward evaluation. Peak divergence covers every
+    post-step state of every trial, including intermediate PDE substeps.
+    """
+
+    alpha: Tensor
+    mask: Tensor
+    velocity: MAC
+    u_in: float
+    mu: float
+    geometry: tuple[float, float, float] | None
+    loss_history: tuple[float, ...]
+    horizon_history: tuple[int, ...]
+    peak_divergence: float
+    seconds: float
+
+
+def _rollout_4dvar(
+    grid: MaskedMACGrid,
+    alpha: Tensor,
+    cond: Tensor,
+    horizon: int,
+    config: LongHorizon4DVarConfig,
+    model: PxDFluidWorldModelV4 | UnconstrainedFluidBaselineV4 | None = None,
+) -> MAC:
+    """Keep the full time derivative while recomputing segment internals."""
+    dt = config.dt / config.substeps
+
+    def segment(u: Tensor, v: Tensor, a: Tensor, c: Tensor, steps: int) -> MAC:
+        # Use fresh XL history on entry so checkpoint replay is deterministic.
+        if model is not None:
+            return model.rollout((u, v), c, grid, steps, dt, alpha=a)
+        return obstacle_rollout(
+            grid, initial_velocity=(u, v), alpha=a, u_in=c[0], nu=c[2], dt=dt, steps=steps
+        )
+
+    u = cond[0].expand(grid.nx + 1, grid.ny)
+    v = alpha.new_zeros(grid.nx, grid.ny + 1)
+    size = config.checkpoint_steps or horizon
+    us, vs = [], []
+    for start in range(0, horizon, size):
+        steps = min(horizon - start, size) * config.substeps
+        if config.checkpoint_steps and torch.is_grad_enabled():
+            x, y = checkpoint(segment, u, v, alpha, cond, steps, use_reentrant=False)
+        else:
+            x, y = segment(u, v, alpha, cond, steps)
+        us.append(x)
+        vs.append(y)
+        u, v = x[-1], y[-1]
+    return torch.cat(us), torch.cat(vs)
+
+
+def invert_long_horizon_vortex_4dvar(
+    grid: MaskedMACGrid,
+    probes: PhysicalProbeSpec,
+    observations: Tensor,
+    *,
+    config: LongHorizon4DVarConfig | None = None,
+    model: PxDFluidWorldModelV4 | UnconstrainedFluidBaselineV4 | None = None,
+) -> LongHorizon4DVarResult:
+    """Fit geometry and optionally log speed and viscosity from velocity probes.
+
+    Each update replays a growing prefix from time zero. Adam moments carry
+    across stage transitions. The sole data term is velocity MSE. Pixel fits
+    add TV, solid-fraction and annealed binarity penalties. As in tomography,
+    a narrowing Gaussian smooths the optimizer gradient only. Network weights
+    remain fixed. With model=None, use the first-order Brinkman PDE stepper.
+    """
+    cfg = config or LongHorizon4DVarConfig()
+    if grid.name != "tube" or grid.profile is not None or not grid.fluid_mask.all():
+        raise ValueError("expected a clear tube grid with uniform inflow")
+    if (
+        observations.shape != (cfg.horizon_schedule[-1], len(probes.locations), 2)
+        or not observations.isfinite().all()
+    ):
+        raise ValueError("expected finite (final horizon, probes, 2) velocity observations")
+    xmax = grid.lx if cfg.upstream_limit is None else cfg.upstream_limit
+    if not 0 < xmax <= grid.lx:
+        raise ValueError("upstream limit must lie within the channel")
+    factor = cfg.pixel_factor
+    if grid.nx % factor or grid.ny % factor:
+        raise ValueError("pixel_factor must divide both grid dimensions")
+    disk = cfg.initial_geometry if cfg.initial_geometry is not None else cfg.initial_blob
+    if disk is not None:
+        x, y, r = disk
+        if not (0 < r <= x <= xmax - r and r <= y <= grid.ly - r):
+            raise ValueError("initial disk must fit inside the search domain")
+
+    data = observations.detach().to(device=grid.device, dtype=torch.float64)
+    _sync(grid.device)
+    start = perf_counter()
+    sharpness = 1 / (cfg.interface_width * min(grid.dx, grid.dy))
+    freeform = cfg.initial_geometry is None
+    if freeform:
+        raw = data.new_full((grid.nx // factor, grid.ny // factor), cfg.initial_logit)
+        columns = torch.arange(raw.shape[0], device=grid.device, dtype=data.dtype)
+        support = (columns[:, None] + 0.5) * factor * grid.dx < xmax
+        if cfg.initial_blob is not None:
+            seed = differentiable_obstacle_alpha(
+                grid,
+                *data.new_tensor(cfg.initial_blob),
+                sharpness=sharpness,
+                alpha_min=cfg.alpha_min,
+            )
+            raw = (2 * (seed - cfg.alpha_min) / (1 - cfg.alpha_min) - 1) * cfg.initial_logit
+    else:
+        raw = data.new_tensor(cfg.initial_geometry)
+        limits = data.new_tensor([xmax, grid.ly])
+    params = [raw.requires_grad_()]
+    rates = [cfg.lr if freeform else cfg.geometry_lr]
+    log_operating = data.new_tensor([cfg.initial_u_in, cfg.initial_mu]).log()
+    if cfg.optimize_conditions:
+        params.append(log_operating.requires_grad_())
+        rates.append(cfg.condition_lr)
+    optimizer = torch.optim.Adam(
+        [{"params": [p], "lr": lr} for p, lr in zip(params, rates)], eps=1e-10, betas=(0.9, 0.99)
+    )
+    horizons = [
+        h for h, count in zip(cfg.horizon_schedule, cfg.stage_iterations) for _ in range(count)
+    ]
+    updates = len(horizons)
+    horizons.append(horizons[-1])
+    losses = []
+    peak = data.new_zeros(())
+    for i, horizon in enumerate(horizons):
+        progress = i / updates
+        optimizer.zero_grad(set_to_none=True)
+        with torch.set_grad_enabled(i < updates):
+            speed, mu = log_operating.exp().unbind()
+            cond = condition_vector(speed, 1.0, mu, grid)
+            if freeform:
+                pixels = torch.where(support, freeform_obstacle_alpha(raw, cfg.alpha_min), 1.0)
+                alpha = pixels
+                if factor > 1:
+                    alpha = pixels.repeat_interleave(factor, 0).repeat_interleave(factor, 1)
+            else:
+                alpha = differentiable_obstacle_alpha(
+                    grid, *raw.unbind(), sharpness=sharpness, alpha_min=cfg.alpha_min
+                )
+            full = _rollout_4dvar(grid, alpha, cond, horizon, cfg, model)
+            velocity = tuple(v[cfg.substeps - 1 :: cfg.substeps] for v in full)
+            loss = (probes.sample(velocity, grid) - data[:horizon]).square().mean()
+            objective = loss + _regularizer(pixels, cfg, progress) if freeform else loss
+        with torch.no_grad():
+            peak = torch.maximum(peak, grid.divergence(full).abs().amax())
+            losses.append(loss.detach())
+        if i == updates:
+            break
+        for p, grad in zip(params, torch.autograd.grad(objective, params)):
+            p.grad = grad
+        if freeform and cfg.gradient_smoothing:
+            raw.grad = _smooth_gradient(raw.grad, cfg.gradient_smoothing * (1 - progress) + 0.45)
+        for group, rate in zip(optimizer.param_groups, rates):
+            group["lr"] = rate * (0.52 + 0.48 * cos(pi * progress))
+        optimizer.step()
+        if not freeform:
+            # Project the disk back inside the channel after each Adam update.
+            with torch.no_grad():
+                raw[2].clamp_(1e-8 * min(xmax, grid.ly), 0.5 * min(xmax, grid.ly))
+                raw[:2].clamp_(raw[2], limits - raw[2])
+    _sync(grid.device)
+    seconds = perf_counter() - start
+    return LongHorizon4DVarResult(
+        alpha=alpha,
+        mask=alpha < 0.5,
+        velocity=velocity,
+        u_in=speed.item(),
+        mu=mu.item(),
+        geometry=None if freeform else tuple(raw.detach().tolist()),
+        loss_history=tuple(torch.stack(losses).tolist()),
+        horizon_history=tuple(horizons),
+        peak_divergence=peak.item(),
+        seconds=seconds,
+    )
