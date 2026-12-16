@@ -1,19 +1,106 @@
-"""Sparse probes and differentiable operating-condition inversion."""
+"""Sparse-probe assimilation of operating conditions and smooth obstacle geometry."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 from torch import Tensor
 
-from .geometry import MAC, MaskedMACGrid, condition_vector, mac_to_collocated, make_tube_domain
+from .elliptic_scf import MaskedEllipticSCF
+from .geometry import (
+    MAC,
+    MaskedMACGrid,
+    collocated_to_mac,
+    condition_vector,
+    mac_to_collocated,
+    make_tube_domain,
+)
 from .oracle_ns2d import NS2DOracle
 
 if TYPE_CHECKING:
     from .world_model import PxDFluidWorldModel
+
+
+def differentiable_obstacle_alpha(
+    grid: MaskedMACGrid,
+    cx: Tensor | float,
+    cy: Tensor | float,
+    radius: Tensor | float,
+    sharpness: float | None = None,
+    alpha_min: float = 1e-3,
+) -> Tensor:
+    """Smooth circular Brinkman permeability at cell centers, shape (..., nx, ny).
+
+    Geometry and lengths use physical grid coordinates. Sharpness is the inverse
+    interface width, defaulting to a transition scale of 0.65 grid cells.
+    """
+    if sharpness is None:
+        sharpness = 1.0 / (0.65 * min(grid.dx, grid.dy))
+    if not isfinite(sharpness) or sharpness <= 0 or not 0 < alpha_min < 1:
+        raise ValueError("expected positive sharpness and 0 < alpha_min < 1")
+    params = torch.broadcast_tensors(
+        *(torch.as_tensor(v, device=grid.device) for v in (cx, cy, radius))
+    )
+    xyz = torch.stack(params, -1)
+    if not xyz.is_floating_point():
+        xyz = xyz.float()
+    if not xyz.isfinite().all() or (xyz[..., 2] <= 0).any():
+        raise ValueError("expected finite center and positive radius")
+    x = (torch.arange(grid.nx, device=grid.device, dtype=xyz.dtype) + 0.5) * grid.dx
+    y = (torch.arange(grid.ny, device=grid.device, dtype=xyz.dtype) + 0.5) * grid.dy
+    xy = torch.stack(torch.meshgrid(x, y, indexing="ij"), -1)
+    # vector_norm gives a finite subgradient even at a cell-centered obstacle.
+    dist = torch.linalg.vector_norm(xy - xyz[..., None, None, :2], dim=-1)
+    return alpha_min + (1 - alpha_min) * torch.sigmoid((dist - xyz[..., 2, None, None]) * sharpness)
+
+
+def obstacle_rollout(
+    grid: MaskedMACGrid,
+    geometry: Tensor,
+    *,
+    steps: int,
+    dt: float,
+    u_in: float = 1.0,
+    nu: float = 0.002,
+    sharpness: float | None = None,
+    alpha_min: float = 1e-3,
+) -> MAC:
+    """Transient channel flow after introducing a porous cylinder in plug flow.
+
+    Supply (..., 3) physical (cx, cy, radius) parameters on a uniform tube.
+    One step uses explicit upwind momentum, implicit Brinkman drag and a
+    variable-coefficient pressure solve. The drag factor 1/(1 + dt * kappa)
+    multiplies *both* the provisional momentum and the pressure gradient.
+    The caller must choose a stable explicit step for advection and viscosity.
+    """
+    if grid.name != "tube" or grid.profile is not None or not grid.fluid_mask.all():
+        raise ValueError("expected a clear tube grid with uniform inflow")
+    if steps < 1 or not all(isfinite(v) and v > 0 for v in (dt, u_in, nu)):
+        raise ValueError("expected steps >= 1 and positive dt, u_in, nu")
+    if geometry.shape[-1:] != (3,) or not geometry.is_floating_point():
+        raise ValueError("expected floating-point (..., 3) cylinder parameters")
+    geometry = geometry.to(grid.device)
+    alpha = differentiable_obstacle_alpha(
+        grid, *geometry.unbind(-1), sharpness=sharpness, alpha_min=alpha_min
+    )
+    ax, ay = collocated_to_mac(torch.stack((alpha, alpha), -3))
+    speed = geometry.new_tensor(u_in)
+    viscosity = geometry.new_tensor(nu)
+    flux = grid.boundary_flux(speed)
+    u, v = torch.full_like(ax, u_in), torch.zeros_like(ay)
+    oracle = NS2DOracle()
+    solver = MaskedEllipticSCF(grid, preconditioner="multigrid")
+    us, vs = [], []
+    for _ in range(steps):
+        du, dv = oracle._rhs((u, v), grid, speed, viscosity)
+        predictor = (ax * (u + dt * du), ay * (v + dt * dv))
+        (u, v), _ = solver.project(predictor, flux, alpha=alpha)
+        us.append(u)
+        vs.append(v)
+    return torch.stack(us, -3), torch.stack(vs, -3)
 
 
 @dataclass(frozen=True)
@@ -38,6 +125,121 @@ class SparseSensorSpec:
             p = pressure[..., list(x), list(y)]
             probes = torch.cat((probes, p.unsqueeze(-1)), dim=-1)
         return probes
+
+
+@dataclass(frozen=True)
+class ObstacleInversionResult:
+    """Fitted cylinder and L-BFGS trial history (cx, cy, radius, probe MSE)."""
+
+    cx: float
+    cy: float
+    radius: float
+    loss: float
+    trajectory: tuple[tuple[float, float, float, float], ...]
+    evaluations: int
+
+
+def invert_hidden_obstacle(
+    grid: MaskedMACGrid,
+    sensors: SparseSensorSpec,
+    observations: Tensor,
+    *,
+    initial: tuple[float, float, float],
+    dt: float,
+    u_in: float = 1.0,
+    nu: float = 0.002,
+    sharpness: float | None = None,
+    alpha_min: float = 1e-3,
+    max_iter: int = 22,
+    gradient: Literal["adjoint", "finite_difference"] = "adjoint",
+) -> ObstacleInversionResult:
+    """Fit a cylinder using only a (time, probes, 2) velocity series.
+
+    Each L-BFGS trial differentiates the entire rollout through the implicit
+    Sternheimer adjoint. For benchmarking, the black-box alternative evaluates
+    the base and six central-difference perturbations in a single forward batch.
+    The evaluation count includes all forward trajectories, including probes
+    of the objective during the line search, and excludes adjoint passes.
+    """
+    if gradient not in ("adjoint", "finite_difference") or max_iter < 1:
+        raise ValueError("expected a supported gradient method and positive max_iter")
+    if (
+        sensors.include_pressure
+        or observations.ndim != 3
+        or len(observations) == 0
+        or observations.shape[1:] != (len(sensors.locations), 2)
+        or not observations.isfinite().all()
+    ):
+        raise ValueError("expected finite velocity series of shape (time, probes, 2)")
+    if any(x >= grid.nx or y >= grid.ny for x, y in sensors.locations):
+        raise ValueError("sensor outside grid")
+    data = observations.detach().to(device=grid.device, dtype=torch.float64)
+    widths = data.new_tensor((grid.lx, grid.ly))
+    rmax = 0.5 * min(grid.lx, grid.ly)
+    guess = data.new_tensor(initial)
+    if guess.shape != (3,):
+        raise ValueError("expected initial (cx, cy, radius)")
+    # Keep all iterates inside the domain without hard clipping the gradient.
+    r = guess[2:]
+    unit = torch.cat(((guess[:2] - r) / (widths - 2 * r), r / rmax))
+    if not ((unit > 0) & (unit < 1)).all():
+        raise ValueError("the initial disk must lie strictly within the channel")
+    raw = torch.logit(unit).requires_grad_()
+    opt = torch.optim.LBFGS(
+        [raw],
+        max_iter=max_iter,
+        line_search_fn="strong_wolfe",
+        tolerance_grad=1e-9,
+        tolerance_change=1e-13,
+    )
+    history = []
+    eps = 1e-5
+    eye = torch.eye(3, dtype=data.dtype, device=data.device)
+    offsets = eps * torch.cat((data.new_zeros((1, 3)), eye, -eye))
+    # Normalize the optimizer residual by a typical wake perturbation, while
+    # retaining physical velocity-squared units in the reported objective.
+    scale = (0.1 * u_in) ** 2
+
+    def decode(z: Tensor) -> Tensor:
+        bounded = torch.sigmoid(z)
+        radius = rmax * bounded[..., 2:]
+        center = radius + (widths - 2 * radius) * bounded[..., :2]
+        return torch.cat((center, radius), -1)
+
+    def mse(disk: Tensor) -> Tensor:
+        velocity = obstacle_rollout(
+            grid,
+            disk,
+            steps=len(data),
+            dt=dt,
+            u_in=u_in,
+            nu=nu,
+            sharpness=sharpness,
+            alpha_min=alpha_min,
+        )
+        return (sensors.sample(velocity) - data).square().mean((-3, -2, -1))
+
+    def closure() -> Tensor:
+        if gradient == "adjoint":
+            loss = mse(decode(raw))
+            (raw.grad,) = torch.autograd.grad(loss / scale, raw)
+        else:
+            with torch.no_grad():
+                values = mse(decode(raw + offsets))
+                loss = values[0]
+                raw.grad = (values[1:4] - values[4:]) / (2 * eps * scale)
+        history.append((*decode(raw.detach()).tolist(), loss.item()))
+        return loss.detach() / scale
+
+    opt.step(closure)
+    with torch.no_grad():
+        disk = decode(raw)
+        n = len(history) * (1 if gradient == "adjoint" else len(offsets))
+        # Strong Wolfe can restore an earlier trial if the search terminates.
+        if tuple(disk.tolist()) != history[-1][:3]:
+            history.append((*disk.tolist(), mse(disk).item()))
+            n += 1
+    return ObstacleInversionResult(*history[-1], tuple(history), n)
 
 
 @dataclass(frozen=True)

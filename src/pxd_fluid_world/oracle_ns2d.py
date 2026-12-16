@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import isfinite
+from typing import Literal
 
 import torch
 from torch import Tensor
@@ -18,6 +19,7 @@ class NS2DConfig:
 
     dt: float = 0.01
     upwind_fraction: float = 1.0
+    preconditioner: Literal["jacobi", "multigrid"] = "jacobi"
 
     def __post_init__(self) -> None:
         if not isfinite(self.dt) or self.dt <= 0:
@@ -78,7 +80,9 @@ class NS2DOracle:
         """Project a quiescent interior with the specified normal boundary flux."""
         grid = grid.to(cond.device)
         flux = grid.boundary_flux(cond[..., 0])
-        return MaskedEllipticSCF(grid).project(flux, flux)[0]
+        return MaskedEllipticSCF(grid, preconditioner=self.config.preconditioner).project(
+            flux, flux
+        )[0]
 
     def _rhs(self, velocity: MAC, grid: MaskedMACGrid, speed: Tensor, nu: Tensor) -> MAC:
         u, v = velocity
@@ -132,7 +136,7 @@ class NS2DOracle:
         u, v = grid.enforce_bc(u_mac, flux)
         nu = (mu / rho)[..., None, None]
         alpha = rho.reciprocal()[..., None, None]
-        solver = MaskedEllipticSCF(grid)
+        solver = MaskedEllipticSCF(grid, preconditioner=self.config.preconditioner)
         du, dv = self._rhs((u, v), grid, speed, nu)
         half, _ = solver.project((u + 0.5 * dt * du, v + 0.5 * dt * dv), flux, alpha)
         du, dv = self._rhs(half, grid, speed, nu)

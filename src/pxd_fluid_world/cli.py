@@ -86,17 +86,26 @@ def _evaluation_cases(dataset: str, root: Path, seed: int) -> list[Sample]:
         return [data[i] for i in range(_CASES, 2 * _CASES)]
     native = CFDBenchDataset(root, dtype=torch.float64, frames=_STEPS + 1)
     # Prioritize different problems, then distinct subsets, then further cases.
-    indices: dict[int, None] = {}
+    chosen: dict[int, Sample] = {}
+    excluded = set()
     for depth in (1, 2, 3):
         seen = set()
         for i, case in enumerate(native.cases):
             key = case.path.parts[-3:][:depth]
-            if key not in seen:
-                indices[i] = None
-                seen.add(key)
-            if len(indices) == _CASES:
-                break
-    return [native[i] for i in indices]
+            if key in seen or i in excluded:
+                continue
+            if i not in chosen:
+                preview = case.load(frames=1)[-1]
+                if not preview["valid_conditions"] or preview["frames"] < _STEPS + 1:
+                    excluded.add(i)
+                    continue
+                chosen[i] = native[i]
+            seen.add(key)
+            if len(chosen) == _CASES:
+                return list(chosen.values())
+    if not chosen:
+        raise ValueError("No valid CFDBench case with at least five frames")
+    return list(chosen.values())
 
 
 def run_benchmark(dataset: str, root: Path, seed: int = 0) -> dict:

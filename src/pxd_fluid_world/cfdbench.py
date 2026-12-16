@@ -99,11 +99,16 @@ class CFDBenchCase:
 
     path: Path
 
+    @property
+    def parameters(self) -> dict[str, Any]:
+        """Native parameters including optional geometry and orientation flags."""
+        raw = json.loads((self.path / "case.json").read_text(encoding="utf-8"))
+        return {key.lower(): value for key, value in raw.items()}
+
     def load(self, *, dtype: torch.dtype = torch.float32, frames: int | None = None) -> Sample:
         """Read a prefix of a trajectory, converting on-disk (T,y,x) to (T,x,y)."""
         problem, subset, case = self.path.parts[-3:]
-        params = json.loads((self.path / "case.json").read_text(encoding="utf-8"))
-        params = {key.lower(): value for key, value in params.items()}
+        params = self.parameters
         speed = _parameter(
             params,
             "vel_top",
@@ -118,7 +123,14 @@ class CFDBenchCase:
         rho = _parameter(params, "density", "rho")
         mu = _parameter(params, "viscosity", "mu", "dynamic_viscosity")
         dt = float(params.get("dt", 0.001 if problem == "cylinder" else 0.1))
-        if min(rho, mu, dt) <= 0 or not all(map(isfinite, (rho, mu, dt, speed))):
+        # tube/prop/case0050..0059 contain literal zero density. Retain the
+        # observations and Re=0, but flag them as unsuitable for time stepping.
+        zero_density = problem == "tube" and subset == "prop" and rho == 0
+        if (
+            (rho <= 0 and not zero_density)
+            or min(mu, dt) <= 0
+            or not all(map(isfinite, (rho, mu, dt, speed)))
+        ):
             raise ValueError(f"Invalid operating conditions in {self.path}")
 
         u, v = (np.load(self.path / name, mmap_mode="r") for name in ("u.npy", "v.npy"))
@@ -133,7 +145,20 @@ class CFDBenchCase:
         x, y = (torch.from_numpy(a[:frames].swapaxes(-2, -1).copy()).to(dtype) for a in (u, v))
         x.masked_fill_(~grid.fluid_mask, 0)
         y.masked_fill_(~grid.fluid_mask, 0)
-        meta = {"problem": problem, "subset": subset, "case": case, "dt": dt}
+        # Uniform keys allow mixed-problem DataLoader collation. The rotated
+        # flag describes the source, not a request to rotate the arrays again.
+        meta = {
+            "problem": problem,
+            "subset": subset,
+            "case": case,
+            "dt": dt,
+            "boundary": "moving_lid" if problem == "cavity" else "inlet_outlet",
+            "rotated": bool(params.get("rotated", False)),
+            "valid_conditions": not zero_density,
+            "dx": grid.dx,
+            "dy": grid.dy,
+            "frames": len(u),
+        }
         return x, y, conditions, grid.fluid_mask, meta
 
 

@@ -13,3 +13,7 @@ checkpoints/
 *.pt
 *.pth
 .codex_last_message.md
+.codex_v020_last_message.md
+*.ckpt
+*.safetensors
+benchmarks/v020_smoke_*.json
