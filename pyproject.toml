@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pxd-fluid-world"
+version = "0.1.0"
+description = "Differentiable masked MAC pressure projection and conditioned 2D fluid dynamics"
+requires-python = ">=3.10"
+readme = "README.md"
+dependencies = ["torch", "numpy"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+data = ["huggingface_hub"]
+
+[project.scripts]
+pxd-fluid-bench = "pxd_fluid_world.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

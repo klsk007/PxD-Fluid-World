@@ -1,0 +1,106 @@
+{
+  "version": "0.1.0",
+  "mode": "fast-cpu",
+  "dataset": "synthetic",
+  "python": "3.12.3",
+  "torch": "2.12.1+cpu",
+  "dtype": "float64",
+  "threads": 1,
+  "seed": 0,
+  "parameters_per_model": 4522,
+  "synthetic_training_cases": 4,
+  "updates_per_model": 8,
+  "rollout_steps": 4,
+  "evaluation_cases": [
+    {
+      "problem": "cavity",
+      "subset": "synthetic",
+      "case": "case0004",
+      "dt": 0.01,
+      "nx": 12,
+      "ny": 8,
+      "condition": [
+        0.8862656308998456,
+        1.1194964179079998,
+        0.011151140743455362,
+        88.97486113155364,
+        1.0886314019237135,
+        1.0
+      ]
+    },
+    {
+      "problem": "tube",
+      "subset": "synthetic",
+      "case": "case0005",
+      "dt": 0.01,
+      "nx": 12,
+      "ny": 8,
+      "condition": [
+        0.9852090039768564,
+        0.9779273745528946,
+        0.017216552388543086,
+        55.96142786903752,
+        1.9260530432596203,
+        1.0
+      ]
+    },
+    {
+      "problem": "dam",
+      "subset": "synthetic",
+      "case": "case0006",
+      "dt": 0.01,
+      "nx": 12,
+      "ny": 8,
+      "condition": [
+        0.946548542254279,
+        1.1683918775662945,
+        0.027544956820055075,
+        40.150348962859795,
+        1.957876466771966,
+        1.0
+      ]
+    },
+    {
+      "problem": "cylinder",
+      "subset": "synthetic",
+      "case": "case0007",
+      "dt": 0.01,
+      "nx": 12,
+      "ny": 8,
+      "condition": [
+        0.7676282579438424,
+        0.9821081140955297,
+        0.02724185922835251,
+        27.67410015653534,
+        2.0626753722352804,
+        1.0
+      ]
+    }
+  ],
+  "projected": {
+    "divergence_linf": 1.9990302815853234e-14,
+    "velocity_rmse": 0.017710623577305393,
+    "final_velocity_rmse": 0.02405679743853706,
+    "max_speed": 1.0719014978352237
+  },
+  "baseline": {
+    "divergence_linf": 0.0689421230957604,
+    "velocity_rmse": 0.017916996713087302,
+    "final_velocity_rmse": 0.024375180480128603,
+    "max_speed": 1.0777916708814999
+  },
+  "synthetic_inversion": {
+    "u_bc_true": 1.1,
+    "u_bc_estimate": 1.0995568552422537,
+    "u_bc_rel_error": 0.0004028588706785907,
+    "mu_true": 0.06,
+    "mu_estimate": 0.06028402687935482,
+    "mu_rel_error": 0.00473378132258051,
+    "evaluations": 16,
+    "loss": 1.132406655980248e-06,
+    "noise_std": 0.001,
+    "sensors": 4,
+    "steps": 2
+  },
+  "elapsed_seconds": 4.06326860000263
+}
