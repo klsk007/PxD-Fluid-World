@@ -1,5 +1,21 @@
 # PxD-Fluid-World 0.5.0
 
+[![arXiv](https://img.shields.io/badge/arXiv-2612.24987-b31b1b.svg)](https://arxiv.org/abs/2612.24987)
+
+> **Paper**: Xin Chen, *Don't Open the Box: Evolving Matter in Latent Space with Self-Consistent Electro-Atomic World Models*, [arXiv:2612.24987](https://arxiv.org/abs/2612.24987) (2026).
+
+### Animated Demonstrations
+
+#### 1. Hard-Projected `MaskedEllipticSCF` Incompressibility vs. Unprojected Porous Wake Rollout
+![MaskedEllipticSCF hard incompressibility vs unprojected wake rollout](docs/assets/fluid_wake_scf_vs_noscf.gif)
+*Non-convex L-shaped obstacle with $100{:}1$ Brinkman permeability contrast and 24 sparse velocity probes: `MaskedEllipticSCF` maintains machine-precision divergence ($\max|\nabla\cdot\mathbf{u}| \sim 10^{-14}$) and clean wake vortex shedding ($58.4\times$ fewer $256^2$ PCG iterations via cached V-cycle multigrid), whereas omitting the elliptic SCF loop corrupts the wake.*
+
+#### 2. 24-Probe Blind Obstacle Tomography via Zero-Unroll Sternheimer Adjoints
+![24-probe coarse-to-fine elliptic pressure tomography vs 4-step porous dynamics](docs/assets/fluid_4dvar_tomography.gif)
+*Coarse-to-fine ($16^2 \to 32^2 \to 64^2$) 4D-Var free-form obstacle inversion from 24 noisy downstream probes ($97.9\times$ faster gradients than $4{,}096\text{-D}$ finite differences): instantaneous $t=0$ elliptic pressure projection achieves $\mathrm{IoU} = 0.908$ in $1.7~\mathrm{s}$, outperforming 4-step porous dynamics ($\mathrm{IoU} = 0.365$).*
+
+---
+
 Which gains in obstacle reconstruction come from the pressure solver, grid resolution and learned dynamics? We tested all three on one NVIDIA L40 using sharp-wall synthetic measurements and differentiable porous inverse models.
 
 - **Pressure solve.** Adaptive multigrid met the <45-iteration target on both 256² bodies. Reusing plans saved 83.3% of variable-coefficient setups and yielded a 1.038× overall speedup at 256².
