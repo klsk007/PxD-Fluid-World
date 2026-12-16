@@ -17,3 +17,6 @@ checkpoints/
 *.ckpt
 *.safetensors
 benchmarks/v020_smoke_*.json
+.codex_v030_last_message.md
+benchmarks/v030_smoke_*.json
+benchmarks/v030_*.json.tmp

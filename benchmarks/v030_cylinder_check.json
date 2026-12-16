@@ -1,0 +1,28 @@
+{
+  "case": "cylinder/bc/case0010",
+  "frame": 701,
+  "mesh_nodes": 39290,
+  "nonempty_fluid_bins": 3866,
+  "comparison": {
+    "velocity-magnitude": {
+      "raw_rms": 1.2031650904239026,
+      "u.npy_rmse": 0.00015263334147616524,
+      "v.npy_rmse": 0.10483811775694472,
+      "transverse_proxy_rmse": 1.22706331907577
+    },
+    "x-velocity": {
+      "raw_rms": 1.187889455315635,
+      "u.npy_rmse": 0.10483921924895276,
+      "v.npy_rmse": 0.0001601785964506178,
+      "transverse_proxy_rmse": 1.2110142268596713
+    },
+    "y-velocity": {
+      "raw_rms": 0.18920005000162265,
+      "u.npy_rmse": 1.2261529916072427,
+      "v.npy_rmse": 1.210130031567387,
+      "transverse_proxy_rmse": 0.010616150918446985
+    }
+  },
+  "source": "https://huggingface.co/datasets/chen-yingfa/CFDBench-raw/resolve/main/04_cylinderflow/case10.zip",
+  "member": "data10-0702.txt"
+}

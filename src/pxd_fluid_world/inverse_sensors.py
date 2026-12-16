@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+from math import cos, isfinite, pi
+from time import perf_counter
 from typing import TYPE_CHECKING, Literal
 
 import torch
@@ -59,18 +60,21 @@ def differentiable_obstacle_alpha(
 
 def obstacle_rollout(
     grid: MaskedMACGrid,
-    geometry: Tensor,
+    geometry: Tensor | None = None,
     *,
+    alpha: Tensor | None = None,
     steps: int,
     dt: float,
     u_in: float = 1.0,
     nu: float = 0.002,
     sharpness: float | None = None,
     alpha_min: float = 1e-3,
-) -> MAC:
-    """Transient channel flow after introducing a porous cylinder in plug flow.
+    return_pressure: bool = False,
+) -> MAC | tuple[MAC, Tensor]:
+    """Transient channel flow after introducing porous obstacles in plug flow.
 
-    Supply (..., 3) physical (cx, cy, radius) parameters on a uniform tube.
+    Supply (..., 3) cylinder parameters or (..., nx, ny) cell permeabilities
+    on a uniform tube. Optional pressure is impulse / dt at unit density.
     One step uses explicit upwind momentum, implicit Brinkman drag and a
     variable-coefficient pressure solve. The drag factor 1/(1 + dt * kappa)
     multiplies *both* the provisional momentum and the pressure gradient.
@@ -80,27 +84,39 @@ def obstacle_rollout(
         raise ValueError("expected a clear tube grid with uniform inflow")
     if steps < 1 or not all(isfinite(v) and v > 0 for v in (dt, u_in, nu)):
         raise ValueError("expected steps >= 1 and positive dt, u_in, nu")
-    if geometry.shape[-1:] != (3,) or not geometry.is_floating_point():
-        raise ValueError("expected floating-point (..., 3) cylinder parameters")
-    geometry = geometry.to(grid.device)
-    alpha = differentiable_obstacle_alpha(
-        grid, *geometry.unbind(-1), sharpness=sharpness, alpha_min=alpha_min
-    )
+    if (alpha is None) == (geometry is None):
+        raise ValueError("supply either geometry or alpha")
+    if geometry is not None:
+        if geometry.shape[-1:] != (3,) or not geometry.is_floating_point():
+            raise ValueError("expected floating-point (..., 3) cylinder parameters")
+        alpha = differentiable_obstacle_alpha(
+            grid, *geometry.unbind(-1), sharpness=sharpness, alpha_min=alpha_min
+        )
+    elif (
+        not alpha.is_floating_point()
+        or alpha.shape[-2:] != (grid.nx, grid.ny)
+        or not ((alpha > 0) & (alpha <= 1)).all()
+    ):
+        raise ValueError("expected (..., nx, ny) floating-point permeability in (0, 1]")
+    alpha = alpha.to(grid.device)
     ax, ay = collocated_to_mac(torch.stack((alpha, alpha), -3))
-    speed = geometry.new_tensor(u_in)
-    viscosity = geometry.new_tensor(nu)
+    speed = alpha.new_tensor(u_in)
+    viscosity = alpha.new_tensor(nu)
     flux = grid.boundary_flux(speed)
     u, v = torch.full_like(ax, u_in), torch.zeros_like(ay)
     oracle = NS2DOracle()
     solver = MaskedEllipticSCF(grid, preconditioner="multigrid")
-    us, vs = [], []
+    us, vs, pressures = [], [], []
     for _ in range(steps):
         du, dv = oracle._rhs((u, v), grid, speed, viscosity)
         predictor = (ax * (u + dt * du), ay * (v + dt * dv))
-        (u, v), _ = solver.project(predictor, flux, alpha=alpha)
+        (u, v), impulse = solver.project(predictor, flux, alpha=alpha)
+        if return_pressure:
+            pressures.append(impulse / dt)
         us.append(u)
         vs.append(v)
-    return torch.stack(us, -3), torch.stack(vs, -3)
+    states = torch.stack(us, -3), torch.stack(vs, -3)
+    return (states, torch.stack(pressures, -3)) if return_pressure else states
 
 
 @dataclass(frozen=True)
@@ -352,3 +368,352 @@ def run_inversion_demo(seed: int = 0) -> dict[str, float | int]:
         "sensors": len(sensors.locations),
         "steps": steps,
     }
+
+
+def freeform_obstacle_alpha(logits: Tensor, alpha_min: float = 0.02) -> Tensor:
+    """Independent bounded cell permeabilities, with optional leading batch axes."""
+    if logits.ndim < 2 or not logits.is_floating_point() or not 0 < alpha_min < 1:
+        raise ValueError("expected floating-point pixel logits and 0 < alpha_min < 1")
+    return alpha_min + (1 - alpha_min) * logits.sigmoid()
+
+
+@dataclass(frozen=True)
+class FreeformTomographyConfig:
+    """Unit-density channel, cosine Adam schedule and resolution-normalized penalties.
+
+    Pressure residuals (if present) are converted to impulse and multiplied by
+    pressure_weight. The binary penalty ramps from zero over the second half.
+    Gradient smoothing is an optimizer preconditioner, never applied to alpha.
+    """
+
+    dt: float = 0.21 / 64
+    nu: float = 0.002
+    u_in: float = 1.0
+    alpha_min: float = 0.02
+    initial_logit: float = 4.0
+    max_iter: int = 180
+    lr: float = 1.0
+    tv_weight: float = 0.24
+    sparse_weight: float = 0.03
+    binary_weight: float = 0.6
+    tv_epsilon: float = 0.001
+    pressure_weight: float = 5.0
+    gradient_smoothing: float = 2.5
+
+    def __post_init__(self) -> None:
+        positive = (self.dt, self.nu, self.u_in, self.lr, self.tv_epsilon, self.pressure_weight)
+        weights = (self.tv_weight, self.sparse_weight, self.binary_weight, self.gradient_smoothing)
+        if (
+            not all(isfinite(x) and x > 0 for x in positive)
+            or not all(isfinite(x) and x >= 0 for x in weights)
+            or not isfinite(self.initial_logit)
+            or not 0 < self.alpha_min < 1
+            or self.max_iter < 1
+        ):
+            raise ValueError("invalid free-form tomography configuration")
+
+
+@dataclass(frozen=True)
+class FreeformTomographyResult:
+    """The last iterate, including one final forward evaluation without an adjoint.
+
+    Optional reference metrics use cell-centered velocities and curl at the
+    last time step. The wake is the downstream 3/8 of the channel.
+    """
+
+    alpha: Tensor
+    mask: Tensor
+    velocity: MAC
+    initial_velocity: MAC
+    loss_history: tuple[float, ...]
+    objective_history: tuple[float, ...]
+    iou_history: tuple[float, ...]
+    iterations: int
+    forward_rollouts: int
+    backward_rollouts: int
+    seconds: float
+    iou: float | None = None
+    dice: float | None = None
+    velocity_rmse: float | None = None
+    vorticity_rmse: float | None = None
+    wake_velocity_rmse: float | None = None
+    wake_vorticity_rmse: float | None = None
+
+
+def tomography_field(grid: MaskedMACGrid, alpha: Tensor, velocity: MAC) -> Tensor:
+    """Stack (permeability, u, v, curl) for a single frame in (x, y) order."""
+    u, v = mac_to_collocated(velocity)
+    curl = (
+        torch.gradient(v, spacing=grid.dx, dim=0)[0] - torch.gradient(u, spacing=grid.dy, dim=1)[0]
+    )
+    return torch.stack((alpha, u, v, curl))
+
+
+def _regularizer(alpha: Tensor, config: FreeformTomographyConfig, progress: float) -> Tensor:
+    # Forward differences with zero normal derivative on the final row and column.
+    dx = torch.nn.functional.pad(alpha.diff(dim=-2), (0, 0, 0, 1))
+    dy = torch.nn.functional.pad(alpha.diff(dim=-1), (0, 1))
+    tv = torch.sqrt(dx.square() + dy.square() + config.tv_epsilon**2)
+    return (
+        config.tv_weight * tv.mean()
+        + config.sparse_weight * (1 - alpha).mean()
+        + config.binary_weight * max(0, 2 * progress - 1) * (alpha * (1 - alpha)).mean()
+    )
+
+
+def _smooth_gradient(grad: Tensor, width: float) -> Tensor:
+    def kernel(n: int) -> Tensor:
+        pos = torch.arange(n, dtype=grad.dtype, device=grad.device)
+        return torch.softmax(-0.5 * ((pos[:, None] - pos) / width).square(), dim=1)
+
+    return kernel(grad.shape[0]) @ grad @ kernel(grad.shape[1]).T
+
+
+def _sync(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def invert_freeform_obstacle_field(
+    grid: MaskedMACGrid,
+    sensors: SparseSensorSpec,
+    observations: Tensor,
+    *,
+    config: FreeformTomographyConfig | None = None,
+    true_alpha: Tensor | None = None,
+    true_velocity: MAC | None = None,
+) -> FreeformTomographyResult:
+    """Fit all nx * ny logits from noisy (time, sensors, 2 or 3) data.
+
+    The implicit adjoint differentiates the entire time series. Both reference
+    arguments are optional and used only for diagnostics. To avoid recomputing
+    the reference trajectory when supplying true_alpha, also pass its final
+    frame as true_velocity. Reference simulations are outside the fit timer
+    and the reported rollout counts.
+    """
+    cfg = config or FreeformTomographyConfig()
+    shape = grid.nx, grid.ny
+    if min(shape) < 2:
+        raise ValueError("require at least two cells along each axis")
+    if (
+        observations.ndim != 3
+        or observations.shape[1:] != (len(sensors.locations), 2 + int(sensors.include_pressure))
+        or not len(observations)
+        or not observations.isfinite().all()
+        or any(x >= grid.nx or y >= grid.ny for x, y in sensors.locations)
+    ):
+        raise ValueError("invalid observations or probe locations")
+    data = observations.detach().to(grid.device, torch.float64)
+    options = dict(steps=len(data), dt=cfg.dt, nu=cfg.nu, u_in=cfg.u_in)
+    scale = data.new_ones(data.shape[-1])
+    if sensors.include_pressure:
+        scale[-1] = cfg.pressure_weight * cfg.dt
+    if true_alpha is not None:
+        if true_alpha.shape != shape or not ((true_alpha > 0) & (true_alpha <= 1)).all():
+            raise ValueError("expected positive (nx, ny) reference permeability <= 1")
+        true_alpha = true_alpha.detach().to(data)
+        solid = true_alpha < 0.5
+    if true_velocity is not None and (
+        len(true_velocity) != 2
+        or any(v.shape != m.shape for v, m in zip(true_velocity, grid.interior))
+    ):
+        raise ValueError("expected a single reference MAC frame")
+
+    _sync(grid.device)
+    start = perf_counter()
+    logits = data.new_full(shape, cfg.initial_logit, requires_grad=True)
+    optimizer = torch.optim.Adam([logits], lr=cfg.lr, eps=1e-10, betas=(0.9, 0.99))
+    losses, objectives, ious = [], [], []
+    for i in range(cfg.max_iter + 1):
+        progress = i / cfg.max_iter
+        optimizer.zero_grad(set_to_none=True)
+        with torch.set_grad_enabled(i < cfg.max_iter):
+            alpha = freeform_obstacle_alpha(logits, cfg.alpha_min)
+            out = obstacle_rollout(
+                grid, alpha=alpha, return_pressure=sensors.include_pressure, **options
+            )
+            states, pressure = out if sensors.include_pressure else (out, None)
+            error = (sensors.sample(states, pressure) - data) * scale
+            loss = error.square().mean()
+            objective = loss + _regularizer(alpha, cfg, progress)
+        if i == 0:
+            initial_velocity = tuple(v[-1].detach().clone() for v in states)
+        losses.append(loss.detach())
+        objectives.append(objective.detach())
+        if true_alpha is not None:
+            mask = alpha.detach() < 0.5
+            union = (mask | solid).sum()
+            ious.append(torch.where(union > 0, (mask & solid).sum().double() / union, 1.0))
+        if i == cfg.max_iter:
+            break
+        (grad,) = torch.autograd.grad(objective, logits)
+        if cfg.gradient_smoothing:
+            grad = _smooth_gradient(grad, cfg.gradient_smoothing * (1 - progress) + 0.45)
+        logits.grad = grad
+        optimizer.param_groups[0]["lr"] = cfg.lr * (0.52 + 0.48 * cos(pi * progress))
+        optimizer.step()
+    _sync(grid.device)
+    seconds = perf_counter() - start
+    velocity = tuple(v[-1].clone() for v in states)
+    history = tuple(torch.stack(ious).tolist()) if ious else ()
+    metrics = {}
+    if true_alpha is not None:
+        metrics.update(iou=history[-1], dice=2 * history[-1] / (1 + history[-1]))
+        if true_velocity is None:
+            reference = obstacle_rollout(grid, alpha=true_alpha, **options)
+            true_velocity = tuple(v[-1] for v in reference)
+    if true_velocity is not None:
+        truth = tuple(v.detach().to(data) for v in true_velocity)
+        delta = tuple(v - w for v, w in zip(velocity, truth))
+        error = tomography_field(grid, alpha, delta)[1:]
+        for prefix, start_x in (("", 0), ("wake_", 5 * grid.nx // 8)):
+            metrics[prefix + "velocity_rmse"] = error[:2, start_x:].square().mean().sqrt().item()
+            metrics[prefix + "vorticity_rmse"] = error[2, start_x:].square().mean().sqrt().item()
+    return FreeformTomographyResult(
+        alpha=alpha,
+        mask=alpha < 0.5,
+        velocity=velocity,
+        initial_velocity=initial_velocity,
+        loss_history=tuple(torch.stack(losses).tolist()),
+        objective_history=tuple(torch.stack(objectives).tolist()),
+        iou_history=history,
+        iterations=cfg.max_iter,
+        forward_rollouts=cfg.max_iter + 1,
+        backward_rollouts=cfg.max_iter,
+        seconds=seconds,
+        **metrics,
+    )
+
+
+def _measure_gradient(device: torch.device, fn) -> tuple[Tensor, float, int | None]:
+    """Synchronized wall time and incremental peak live CUDA tensor storage."""
+    _sync(device)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+        base = torch.cuda.memory_allocated(device)
+    start = perf_counter()
+    result = fn()
+    _sync(device)
+    ms = 1000 * (perf_counter() - start)
+    peak = torch.cuda.max_memory_allocated(device) - base if device.type == "cuda" else None
+    return result, ms, peak
+
+
+def benchmark_adjoint_vs_fd_gradient(
+    grid: MaskedMACGrid,
+    num_params_list: tuple[int, ...] = (3, 16, 64, 256, 1024, 4096),
+    *,
+    steps: int = 5,
+    dt: float | None = None,
+    batch_size: int = 64,
+    seed: int = 2026,
+) -> list[dict]:
+    """Time one gradient of transient sparse-probe velocity MSE per method and P.
+
+    P=3 uses a physical disk. Square P uses bilinearly upsampled pixel logits
+    (direct pixels at full resolution). All methods fit the same clean synthetic
+    probe series. The FD measurement includes one base rollout and both signs
+    of *every* perturbation. Warm-up and data generation are outside the counts.
+    """
+    from math import isqrt
+
+    if (
+        batch_size < 1
+        or steps < 1
+        or any(p < 1 or (p != 3 and isqrt(p) ** 2 != p) for p in num_params_list)
+    ):
+        raise ValueError("expected positive steps, batch size and square P or P=3")
+    if dt is None:
+        dt = 0.21 * min(grid.dx, grid.dy)
+    options = dict(steps=steps, dt=dt, alpha_min=0.02)
+    device = grid.device
+    rng = torch.Generator().manual_seed(seed)
+    sensors = SparseSensorSpec(
+        tuple(
+            (int(x * grid.nx), int(y * grid.ny))
+            for x in (0.27, 0.39, 0.48, 0.66)
+            for y in (0.26, 0.45, 0.49, 0.55, 0.65, 0.72)
+        )
+    )
+    lengths = torch.tensor(
+        (grid.lx, grid.ly, min(grid.lx, grid.ly)), device=device, dtype=torch.float64
+    )
+    disk = lengths * lengths.new_tensor([0.34, 0.46, 0.12])
+    target = sensors.sample(obstacle_rollout(grid, disk, **options))
+
+    def mse(params: Tensor) -> Tensor:
+        if params.shape[-1] == 3:
+            states = obstacle_rollout(grid, params, **options)
+        else:
+            side = isqrt(params.shape[-1])
+            logits = params.reshape(-1, 1, side, side)
+            if (side, side) != (grid.nx, grid.ny):
+                logits = torch.nn.functional.interpolate(
+                    logits, size=(grid.nx, grid.ny), mode="bilinear", align_corners=False
+                )
+            alpha = freeform_obstacle_alpha(logits.reshape(*params.shape[:-1], grid.nx, grid.ny))
+            states = obstacle_rollout(grid, alpha=alpha, **options)
+        return (sensors.sample(states) - target).square().mean((-3, -2, -1))
+
+    def adjoint(base: Tensor) -> Tensor:
+        z = base.detach().requires_grad_()
+        return torch.autograd.grad(mse(z), z)[0]
+
+    def fd_batch(base: Tensor, eps: float, begin: int, end: int) -> Tensor:
+        # Row 0 is unperturbed. Rows 1,2 give +,- for pixel zero, and so on.
+        idx = torch.arange(begin, end, device=device)
+        trials = base.expand(end - begin, -1).clone()
+        cols = ((idx - 1).clamp_min(0) // 2).unsqueeze(1)
+        signs = (2 * (idx % 2) - 1) * (idx != 0)
+        trials.scatter_add_(1, cols, eps * signs.to(base).unsqueeze(1))
+        return mse(trials)
+
+    def finite_difference(base: Tensor, eps: float) -> Tensor:
+        count = 2 * base.numel() + 1
+        values = torch.cat(
+            [
+                fd_batch(base, eps, i, min(i + batch_size, count))
+                for i in range(0, count, batch_size)
+            ]
+        )
+        return (values[1::2] - values[2::2]) / (2 * eps)
+
+    rows = []
+    for p in num_params_list:
+        if p == 3:
+            base = lengths * lengths.new_tensor([0.31, 0.51, 0.105])
+            eps = 1e-6 * min(grid.dx, grid.dy) * min(grid.nx, grid.ny)
+        else:
+            base = 2.0 + 0.25 * torch.randn(p, generator=rng, dtype=torch.float64).to(device)
+            # A large step can switch a donor-cell upwind stencil at a face
+            # whose transverse velocity is nearly zero.
+            eps = 1e-5
+        # Exercise the same scalar and batched kernels once before timing.
+        adjoint(base)
+        fd_batch(base, eps, 0, min(batch_size, 2 * p + 1))
+        exact, adj_ms, adj_mem = _measure_gradient(device, lambda: adjoint(base))
+        fd, fd_ms, fd_mem = _measure_gradient(device, lambda: finite_difference(base, eps))
+        check = torch.randperm(p, generator=rng)[:16].to(device)
+        error = exact - fd
+        rows.append(
+            dict(
+                num_params=p,
+                parameterization="disk" if p == 3 else "pixel_logits",
+                adjoint_ms=adj_ms,
+                fd_ms=fd_ms,
+                speedup=fd_ms / adj_ms,
+                relative_error=(error.norm() / fd.norm()).item(),
+                subset_indices=check.tolist(),
+                subset_relative_error=(error[check].norm() / fd[check].norm()).item(),
+                max_abs_error=error.abs().max().item(),
+                epsilon=eps,
+                adjoint_forward=1,
+                adjoint_backward=1,
+                fd_forward=2 * p + 1,
+                fd_backward=0,
+                fd_batches=(2 * p + batch_size) // batch_size,
+                adjoint_peak_bytes=adj_mem,
+                fd_peak_bytes=fd_mem,
+            )
+        )
+    return rows

@@ -1,13 +1,20 @@
 """Conditioned 2D fluid world models with differentiable MAC projection."""
 
-from .cfdbench import CFDBenchCase, CFDBenchDataset, SyntheticCFDBenchDataset
+from .cfdbench import (
+    CFDBenchCase,
+    CFDBenchDataset,
+    SyntheticCFDBenchDataset,
+    estimate_cylinder_velocity,
+)
 from .elliptic_scf import MaskedEllipticSCF, XLSCFState
 from .geometry import (
     MAC,
     DomainMask,
     MaskedMACGrid,
+    balance_mac_boundary_flux,
     collocated_to_mac,
     condition_vector,
+    extract_mac_boundary_flux,
     mac_to_collocated,
     make_cavity_domain,
     make_cylinder_domain,
@@ -15,10 +22,15 @@ from .geometry import (
     make_tube_domain,
 )
 from .inverse_sensors import (
+    FreeformTomographyConfig,
+    FreeformTomographyResult,
     InversionResult,
     ObstacleInversionResult,
     SparseSensorSpec,
+    benchmark_adjoint_vs_fd_gradient,
     differentiable_obstacle_alpha,
+    freeform_obstacle_alpha,
+    invert_freeform_obstacle_field,
     invert_hidden_obstacle,
     invert_operating_conditions,
     obstacle_rollout,
@@ -27,14 +39,18 @@ from .oracle_ns2d import NS2DConfig, NS2DOracle
 from .world_model import (
     ConditionEncoder,
     FNO2dFluidBaseline,
+    FNO2dFluidBaselineV3,
+    FluxCalibratedBC,
     MaskedLatentAutoencoder,
     PxDFluidWorldModel,
     PxDFluidWorldModelV2,
+    PxDFluidWorldModelV3,
     UnconstrainedFluidBaseline,
     UnconstrainedFluidBaselineV2,
+    UnconstrainedFluidBaselineV3,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "MAC",
@@ -43,6 +59,10 @@ __all__ = [
     "ConditionEncoder",
     "DomainMask",
     "FNO2dFluidBaseline",
+    "FNO2dFluidBaselineV3",
+    "FluxCalibratedBC",
+    "FreeformTomographyConfig",
+    "FreeformTomographyResult",
     "InversionResult",
     "MaskedEllipticSCF",
     "MaskedLatentAutoencoder",
@@ -52,14 +72,22 @@ __all__ = [
     "ObstacleInversionResult",
     "PxDFluidWorldModel",
     "PxDFluidWorldModelV2",
+    "PxDFluidWorldModelV3",
     "SparseSensorSpec",
     "SyntheticCFDBenchDataset",
     "UnconstrainedFluidBaseline",
     "UnconstrainedFluidBaselineV2",
+    "UnconstrainedFluidBaselineV3",
     "XLSCFState",
+    "balance_mac_boundary_flux",
+    "benchmark_adjoint_vs_fd_gradient",
     "collocated_to_mac",
     "condition_vector",
     "differentiable_obstacle_alpha",
+    "estimate_cylinder_velocity",
+    "extract_mac_boundary_flux",
+    "freeform_obstacle_alpha",
+    "invert_freeform_obstacle_field",
     "invert_hidden_obstacle",
     "invert_operating_conditions",
     "mac_to_collocated",

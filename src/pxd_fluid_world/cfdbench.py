@@ -17,6 +17,7 @@ from torch.utils.data import Dataset
 from .geometry import (
     MaskedMACGrid,
     condition_vector,
+    extract_mac_boundary_flux as extract_mac_boundary_flux,
     mac_to_collocated,
     make_cavity_domain,
     make_cylinder_domain,
@@ -50,7 +51,11 @@ def _parameter(params: dict[str, Any], *keys: str) -> float:
 def _case_grid(
     problem: str, params: dict[str, Any], u: np.ndarray, v: np.ndarray, speed: float
 ) -> MaskedMACGrid:
-    """Map physical coordinates to cell centers measured from the lower left."""
+    """Map CFDBench geometry to the lower-left-origin (x, y) lattice.
+
+    Use geometry before persistent zeros. The interpolated native cylinder
+    records have small nonzero values in the disk, even at its center.
+    """
     _, ny, nx = u.shape
     x0, y0 = float(params.get("x_min", 0)), float(params.get("y_min", 0))
     lx = float(params.get("lx", params.get("width", 1 if problem == "cavity" else 2)))
@@ -70,13 +75,30 @@ def _case_grid(
         return make_cylinder_domain(
             nx, ny, lx, ly, cx - x0, cy - y0, float(params["radius"]), speed
         )
-    elif problem == "dam" and "barrier_width" in params:
-        # The CFDBench barrier begins 0.5 m downstream of the inlet.
-        left = float(params.get("barrier_left", 0.5))
-        right = left + float(params["barrier_width"])
-        x = (torch.arange(nx, dtype=torch.float64)[:, None] + 0.5) * (lx / nx)
-        y = (torch.arange(ny, dtype=torch.float64) + 0.5) * (ly / ny)
-        mask = (x < left) | (x >= right) | (y >= float(params["barrier_height"]))
+    elif problem == "dam" and ("barrier_width" in params or "dam_width" in params):
+        left = float(params.get("barrier_left", params.get("dam_pos", 0.5)))
+        width = _parameter(params, "barrier_width", "dam_width")
+        height = _parameter(params, "barrier_height", "dam_height")
+        if not (0 <= left < left + width <= lx and 0 < height < ly):
+            raise ValueError("Dam barrier must fit inside the domain")
+        # Native dam arrays with dx,dy have stationary samples along the
+        # *inclusive* top of the block and x = i*dx. For a 0.05 x 0.1 dam
+        # this puts all 15 persistent zeros in columns 22,23 and rows 0..16.
+        # Cell-centered coordinates remain the default for custom cases.
+        native = "dx" in params and "dy" in params
+        offset = 0.0 if native else 0.5
+        x = torch.arange(nx, dtype=torch.float64)[:, None] + offset
+        y = torch.arange(ny, dtype=torch.float64) + offset
+        inside = x >= left * nx / lx - 1e-10
+        if native:
+            inside &= x <= (left + width) * nx / lx + 1e-10
+            below = y <= height * ny / ly + 1e-10
+        else:
+            inside &= x < (left + width) * nx / lx
+            below = y < height * ny / ly
+        if not inside.any():  # sub-grid barrier
+            inside[(x - (left + width / 2) * nx / lx).abs().argmin()] = True
+        mask = ~(inside & below)
     elif problem == "dam" and "step_x" in params:
         return make_dam_domain(
             nx, ny, lx, ly, float(params["step_x"]), float(params["step_h"]), speed
@@ -93,6 +115,25 @@ def _case_grid(
     return MaskedMACGrid(nx, ny, lx, ly, fluid_mask=mask, name=problem, u_bc=speed)
 
 
+def estimate_cylinder_velocity(speed: Tensor, axial: Tensor, grid: MaskedMACGrid) -> Tensor:
+    """Estimate Cartesian velocities from the interpolated cylinder channels.
+
+    Pass masked speed and axial arrays in (..., x, y) order. The transverse
+    sign is missing. Estimate it independently per frame by integrating
+    continuity from below after removing the mean defect to respect both
+    walls. Smooth the sign near zero to reduce noise from node averaging.
+    See scripts/check_cylinder_channels.py for comparison with a raw export.
+    """
+    if speed.shape != axial.shape or speed.shape[-2:] != (grid.nx, grid.ny):
+        raise ValueError("Expected two matching (..., nx, ny) fields")
+    transverse_abs = (speed.square() - axial.square()).clamp_min(0).sqrt()
+    (dx,) = torch.gradient(axial, dim=-2)
+    increment = -(grid.dy / grid.dx) * (dx - dx.mean(-1, keepdim=True))
+    estimate = increment.cumsum(-1) - 0.5 * increment
+    transverse = transverse_abs * torch.tanh(3 * estimate / (transverse_abs + 1e-4))
+    return torch.stack((axial, transverse), -3)
+
+
 @dataclass(frozen=True)
 class CFDBenchCase:
     """One extracted problem/subset/caseXXXX directory."""
@@ -106,7 +147,11 @@ class CFDBenchCase:
         return {key.lower(): value for key, value in raw.items()}
 
     def load(self, *, dtype: torch.dtype = torch.float32, frames: int | None = None) -> Sample:
-        """Read a prefix of a trajectory, converting on-disk (T,y,x) to (T,x,y)."""
+        """Read a masked prefix, converting on-disk (T,y,x) to (T,x,y).
+
+        This preserves channel order. The selected native cylinder files
+        contain speed and axial velocity. See estimate_cylinder_velocity.
+        """
         problem, subset, case = self.path.parts[-3:]
         params = self.parameters
         speed = _parameter(

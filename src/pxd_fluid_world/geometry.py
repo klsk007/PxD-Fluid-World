@@ -264,6 +264,41 @@ def mac_to_collocated(velocity: MAC) -> Tensor:
     )
 
 
+def balance_mac_boundary_flux(flux: MAC, grid: MaskedMACGrid) -> MAC:
+    """Retain the boundary trace and remove its net outward volume flux.
+
+    Closed components, including cavity lids and isolated inlet pockets,
+    have no imposed normal flow. Add a uniform outward speed correction
+    over open outlet faces, preserving the measured profile variations.
+    This initializes pressure outlets without prescribing them in the SCF.
+    """
+    x, y = flux
+    if grid.name == "cavity":
+        return torch.zeros_like(x), torch.zeros_like(y)
+    connected = grid.fluid_mask
+    for region in grid.closed_regions:
+        connected = connected & ~region
+    # Signed outward face incidence. Interior and solid faces vanish.
+    cells = connected.to(x)
+    sx = -pad(cells, (0, 0, 1, 1)).diff(dim=-2)
+    sy = -pad(cells, (1, 1)).diff(dim=-1)
+    x = x * (grid.dirichlet[0] | grid.outlet[0]) * sx.abs()
+    y = y * (grid.dirichlet[1] | grid.outlet[1]) * sy.abs()
+    net = (x * sx).sum((-2, -1), keepdim=True) * grid.dy
+    net = net + (y * sy).sum((-2, -1), keepdim=True) * grid.dx
+    ox, oy = grid.outlet
+    length = ox.sum().to(x) * grid.dy + oy.sum().to(x) * grid.dx
+    correction = net / length.clamp_min(min(grid.dx, grid.dy))
+    return x - correction * sx * ox, y - correction * sy * oy
+
+
+def extract_mac_boundary_flux(u_collocated: Tensor, grid: MaskedMACGrid) -> MAC:
+    """Return mass-compatible MAC normal traces from (..., 2, nx, ny) cells."""
+    if u_collocated.shape[-3:] != (2, grid.nx, grid.ny):
+        raise ValueError("Expected (..., 2, nx, ny) collocated velocities")
+    return balance_mac_boundary_flux(collocated_to_mac(u_collocated), grid)
+
+
 def condition_vector(
     u_bc: Tensor | float, rho: Tensor | float, mu: Tensor | float, grid: MaskedMACGrid
 ) -> Tensor:

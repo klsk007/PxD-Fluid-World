@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from weakref import WeakKeyDictionary
 
 import torch
 from torch import Tensor, nn
@@ -10,7 +11,14 @@ from torch.nn import functional as F
 
 from . import elliptic_scf
 from .elliptic_scf import MaskedEllipticSCF
-from .geometry import MAC, MaskedMACGrid, collocated_to_mac, mac_to_collocated
+from .geometry import (
+    MAC,
+    MaskedMACGrid,
+    balance_mac_boundary_flux,
+    collocated_to_mac,
+    extract_mac_boundary_flux,
+    mac_to_collocated,
+)
 
 
 def _boundary_cells(faces: MAC) -> Tensor:
@@ -287,7 +295,13 @@ class _ConditionedOperator(nn.Module):
 
 
 def _transport_rate(
-    faces: MAC, cells: Tensor, nu: Tensor, speed: Tensor, grid: MaskedMACGrid
+    faces: MAC,
+    cells: Tensor,
+    nu: Tensor,
+    speed: Tensor,
+    grid: MaskedMACGrid,
+    *,
+    lid_profile: Tensor | None = None,
 ) -> Tensor:
     """Skew advection and dissipative variable-viscosity diffusion on fluid cells.
 
@@ -314,7 +328,8 @@ def _transport_rate(
         if axis == -2:
             driven = normal * fixed
         elif grid.name == "cavity":
-            driven = grid.drive_profile(speed) * fixed
+            lid = grid.drive_profile(speed) if lid_profile is None else lid_profile
+            driven = lid * fixed
         else:
             driven = None
         if driven is not None:
@@ -418,6 +433,9 @@ class PxDFluidWorldModelV2(nn.Module):
     def forward(self, u_mac: MAC, cond: Tensor, grid: MaskedMACGrid, dt: float) -> MAC:
         return self.step(u_mac, cond, grid, dt)
 
+    def _rollout_context(self, u0_mac: MAC, grid: MaskedMACGrid) -> dict[str, Tensor]:
+        return {}
+
     def rollout(
         self,
         u0_mac: MAC,
@@ -432,11 +450,12 @@ class PxDFluidWorldModelV2(nn.Module):
         if steps < 1:
             raise ValueError("rollout needs at least one step")
         history = elliptic_scf.XLSCFState() if self._project else None
+        context = self._rollout_context(u0_mac, grid)
         states, pressures = [], []
         state = u0_mac
         for _ in range(steps):
             result = self.step(
-                state, cond, grid, dt, return_pressure=return_pressure, xl_state=history
+                state, cond, grid, dt, return_pressure=return_pressure, xl_state=history, **context
             )
             if return_pressure:
                 state, pressure = result
@@ -457,6 +476,345 @@ class UnconstrainedFluidBaselineV2(PxDFluidWorldModelV2):
 
 class FNO2dFluidBaseline(PxDFluidWorldModelV2):
     """FiLM FNO with a MAC residual and prescribed boundary lift, without projection."""
+
+    _project = False
+    _fno = True
+
+
+def _driven_trace(cells: Tensor, grid: MaskedMACGrid) -> Tensor:
+    """The lid is tangential and therefore absent from the normal MAC flux."""
+    if grid.name == "cavity":
+        return cells[..., 0, :, -1]
+    return cells[..., 0, 0, :]
+
+
+class FluxCalibratedBC(nn.Module):
+    """Calibrate a trace from a snapshot and six nominal conditions.
+
+    The inlet of a transient can be much faster than the downstream field.
+    In a solenoidal channel every cross section carries the same flux. Start
+    from its spatial average and advance at a learned multiple of U² dt / Lx,
+    with a smooth limiter at the target. The measured cross-stream variations
+    still enter the profile. The outlet correction changes its mean only.
+    In a cavity the measured lid is tangential and all normal fluxes vanish.
+    """
+
+    def __init__(self, use_observed_bc_trace: bool = True):
+        super().__init__()
+        self.use_observed_bc_trace = use_observed_bc_trace
+        self.condition_encoder = ConditionEncoder(8)
+        self.gates = nn.Sequential(nn.Linear(21, 24), nn.SiLU(), nn.Linear(24, 4))
+        nn.init.zeros_(self.gates[-1].bias)
+        nn.init.normal_(self.gates[-1].weight, std=0.01)
+
+    def calibrate(
+        self,
+        cells: Tensor,
+        cond: Tensor,
+        grid: MaskedMACGrid,
+        dt: float,
+        initial_trace: Tensor | None = None,
+    ) -> tuple[MAC, Tensor, Tensor, Tensor]:
+        """Return balanced normal faces plus predicted, initial and current traces."""
+        batch = torch.broadcast_shapes(cells.shape[:-3], cond.shape[:-1])
+        cells = cells.expand(*batch, -1, -1, -1)
+        cond = cond.to(cells).expand(*batch, 6)
+        speed = cond[..., :1]
+        cavity = grid.name == "cavity"
+        port = grid.dirichlet[1][:, -1] if cavity else grid.dirichlet[0][0]
+        nominal = grid.drive_profile(cond[..., 0]).reshape(*batch, -1) * port
+        measured = extract_mac_boundary_flux(cells, grid)
+        if not self.use_observed_bc_trace:
+            prescribed = nominal
+            first = current = nominal
+        else:
+            current = _driven_trace(cells, grid) if cavity else measured[0][..., 0, :]
+            current = current.expand_as(nominal) * port
+            first = current if initial_trace is None else initial_trace.expand_as(nominal) * port
+            count = port.sum().clamp_min(1)
+            bulk = (cells[..., 0, :, :] * grid.fluid_mask).sum((-2, -1)) / (grid.nx * count)
+            bulk = bulk[..., None].expand_as(speed)
+            scale = speed.abs().clamp_min(1e-5)
+            dtype = self.gates[0].weight.dtype
+            film = self.condition_encoder(cond.to(dtype), grid)
+            stats = torch.cat(
+                (
+                    first.mean(-1, True) / scale,
+                    current.mean(-1, True) / scale,
+                    bulk / scale,
+                    dt * scale / grid.lx,
+                    grid.fluid_mask.sum(-1).amin().expand_as(speed) / grid.ny,
+                ),
+                -1,
+            )
+            features = torch.cat((*[f.flatten(-3) for f in film], stats.to(dtype)), -1)
+            logits = self.gates(features.tanh()).to(cells)
+            rate, blend, memory = logits[..., :3].sigmoid().chunk(3, -1)
+            trace = memory * first + (1 - memory) * current
+            if cavity:
+                # Prefer the measured operating point when the lid differs by
+                # an order of magnitude from the reported speed.
+                confidence = 1 / (1 + (first / scale).square())
+                fraction = blend * confidence * (dt * scale / grid.dy).tanh()
+                prescribed = trace + fraction * (nominal - trace)
+            else:
+                # A contraction or a partial inlet can lower the effective
+                # operating flux. Initialize the learned correction at unity.
+                effective = 1.2 * (math.log(5) + logits[..., 3:]).sigmoid()
+                operating_mean = effective * nominal.sum(-1, True) / count
+                capacity = (0.1 + 1.7 * rate) * scale.square() * dt / grid.lx
+                throughput = bulk + capacity * ((operating_mean - bulk) / capacity).tanh()
+                # Interpolate centered profiles separately from throughput.
+                # Scale nonuniformity down at startup to avoid large backflow.
+                shape = trace + blend * (nominal - trace)
+                variation = shape - port * (shape.sum(-1, True) / count)
+                amplitude = (throughput / scale).abs().clamp_max(1)
+                prescribed = throughput * port + amplitude * variation
+        if cavity:
+            flux = measured
+        else:
+            inlet = prescribed[..., None, :] * grid.dirichlet[0]
+            flux = balance_mac_boundary_flux(
+                (inlet + measured[0] * grid.outlet[0], measured[1]), grid
+            )
+        return flux, prescribed, first, current
+
+    def forward(
+        self, u_collocated: Tensor, cond: Tensor, grid: MaskedMACGrid, dt: float = 0.1
+    ) -> MAC:
+        """Return normal traces on staggered faces with zeros in the interior."""
+        if not math.isfinite(dt) or dt <= 0:
+            raise ValueError("dt must be finite and positive")
+        return self.calibrate(u_collocated, cond, grid.to(u_collocated.device), dt)[0]
+
+
+_geometry_cache: WeakKeyDictionary[MaskedMACGrid, Tensor] = WeakKeyDictionary()
+
+
+def _geometry_channels(grid: MaskedMACGrid) -> Tensor:
+    """Static features including physical L1 distance to the nearest solid/wall cell."""
+    if grid not in _geometry_cache:
+        driven = _boundary_cells(grid.dirichlet)
+        wall = _boundary_cells(grid.solid) | ~grid.fluid_mask
+        if grid.name == "cavity":
+            wall = wall | driven
+        distance = (~wall).double() * (grid.lx + grid.ly)
+        # Two linear scans per axis compute the separable distance transform.
+        for axis, h in enumerate((grid.dx, grid.dy)):
+            idx = torch.arange(distance.size(axis), device=grid.device, dtype=distance.dtype)
+            offset = h * idx.unsqueeze(1 - axis)
+            left = (distance - offset).cummin(axis).values + offset
+            right = (distance + offset).flip(axis).cummin(axis).values.flip(axis) - offset
+            distance = torch.minimum(left, right)
+        x, y = (torch.linspace(-1, 1, n, device=grid.device) for n in (grid.nx, grid.ny))
+        _geometry_cache[grid] = torch.stack(
+            (
+                grid.fluid_mask,
+                driven,
+                _boundary_cells(grid.outlet),
+                *torch.meshgrid(x, y, indexing="ij"),
+                distance / min(grid.lx, grid.ly),
+            )
+        )
+    return _geometry_cache[grid]
+
+
+class _OperatorV3(nn.Module):
+    """Three-resolution residual U-Net or three full-grid spectral blocks."""
+
+    def __init__(self, channels: int, modes: int, fno: bool):
+        super().__init__()
+        if min(channels, modes) < 1:
+            raise ValueError("channels and modes must be positive")
+        self.fno = fno
+        self.film = ConditionEncoder(channels)
+        self.lift = nn.Conv2d(11, channels, 1 if fno else 3, padding=0 if fno else 1)
+        if fno:
+            self.layers = nn.ModuleList(_FourierBlock(channels, modes) for _ in range(3))
+        else:
+            self.down = nn.ModuleList(
+                nn.Sequential(_ResidualBlock(channels), nn.Conv2d(channels, channels, 3, 2, 1))
+                for _ in range(2)
+            )
+            self.mix = _FourierBlock(channels, modes)
+            self.up = nn.ModuleList(
+                nn.Sequential(
+                    nn.Conv2d(2 * channels, channels, 3, padding=1), _ResidualBlock(channels)
+                )
+                for _ in range(2)
+            )
+            self.decode = nn.Conv2d(channels, channels, 1)
+        self.head = nn.Conv2d(channels, 2 if fno else 3, 1)
+        nn.init.normal_(self.head.weight, std=0.01)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, inputs: Tensor, cond: Tensor, grid: MaskedMACGrid) -> Tensor:
+        dtype = self.lift.weight.dtype
+        scale, shift = self.film(cond.to(dtype).reshape(-1, 6), grid)
+        scale = 1 + 0.5 * (scale - 1).tanh()
+        shift = 0.5 * shift.tanh()
+
+        def activate(z: Tensor) -> Tensor:
+            return F.silu(z * scale + shift)
+
+        h = activate(self.lift(inputs.to(dtype).reshape(-1, 11, grid.nx, grid.ny)))
+        if self.fno:
+            for layer in self.layers:
+                h = activate(layer(h))
+        else:
+            skips = []
+            for down in self.down:
+                skips.append(h)
+                h = activate(down(h))
+            h = h + activate(self.mix(h))
+            for up, skip in zip(self.up, reversed(skips)):
+                h = F.interpolate(h, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+                h = activate(up(torch.cat((h, skip), 1)))
+            h = F.silu(self.decode(h))
+        return self.head(h).to(inputs).reshape(*cond.shape[:-1], -1, grid.nx, grid.ny)
+
+
+class PxDFluidWorldModelV3(PxDFluidWorldModelV2):
+    """Trace-conditioned residual dynamics with a multigrid XL pressure projection.
+
+    The two CFL-limited explicit substeps are a local transport prior. The
+    learned increment spans the snapshot, which may cover many CFL intervals.
+    As in V2, face states can be float64 while network weights stay float32.
+    Rollouts retain only the first observed trace and the predicted state.
+    """
+
+    def __init__(
+        self,
+        latent_channels: int = 48,
+        modes: int = 4,
+        *,
+        use_observed_bc_trace: bool = True,
+        channels: int | None = None,
+    ):
+        nn.Module.__init__(self)
+        width = latent_channels if channels is None else channels
+        self.operator = _OperatorV3(width, modes, self._fno)
+        self.boundary = FluxCalibratedBC(use_observed_bc_trace)
+
+    @property
+    def use_observed_bc_trace(self) -> bool:
+        return self.boundary.use_observed_bc_trace
+
+    @use_observed_bc_trace.setter
+    def use_observed_bc_trace(self, value: bool) -> None:
+        self.boundary.use_observed_bc_trace = value
+
+    def _rollout_context(self, u0_mac: MAC, grid: MaskedMACGrid) -> dict[str, Tensor]:
+        if grid.name == "cavity":
+            trace = _driven_trace(mac_to_collocated(u0_mac), grid)
+        else:
+            trace = u0_mac[0][..., 0, :]
+        return {"initial_trace": trace}
+
+    @staticmethod
+    def _transport(
+        faces: MAC,
+        flux: MAC,
+        grid: MaskedMACGrid,
+        dt: float,
+        speed: Tensor,
+        nu: Tensor,
+        lid: Tensor | None,
+    ) -> MAC:
+        diffusion = 2 * nu.amax((-2, -1), True) * (grid.dx**-2 + grid.dy**-2)
+        for _ in range(2):
+            cfl = (
+                faces[0].abs().amax((-2, -1), True) / grid.dx
+                + faces[1].abs().amax((-2, -1), True) / grid.dy
+                + diffusion
+            )
+            cells = mac_to_collocated(faces) * grid.fluid_mask
+            rate = _transport_rate(faces, cells, nu, speed, grid, lid_profile=lid)
+            step = (0.25 / cfl).clamp_max(dt / 2)
+            du, dv = collocated_to_mac(rate * step.unsqueeze(-3))
+            faces = grid.enforce_bc((faces[0] + du, faces[1] + dv), flux)
+        return faces
+
+    def step(
+        self,
+        u_mac: MAC,
+        cond: Tensor,
+        grid: MaskedMACGrid,
+        dt: float,
+        *,
+        return_pressure: bool = False,
+        xl_state: elliptic_scf.XLSCFState | None = None,
+        initial_trace: Tensor | None = None,
+    ) -> MAC | tuple[MAC, Tensor]:
+        """Advance one snapshot and optionally return the pressure in physical units."""
+        if dt <= 0 or not math.isfinite(dt):
+            raise ValueError("dt must be finite and positive")
+        if cond.shape[-1] != 6 or not cond.isfinite().all() or (cond[..., 1:3] <= 0).any():
+            raise ValueError("expected six finite condition values with positive rho and mu")
+        if return_pressure and not self._project:
+            raise ValueError("the unconstrained baseline has no pressure solve")
+        grid = grid.to(u_mac[0].device)
+        batch = torch.broadcast_shapes(u_mac[0].shape[:-2], cond.shape[:-1])
+        cond = cond.to(u_mac[0]).expand(*batch, 6)
+        speed, rho, mu = cond[..., :3].unbind(-1)
+        observed = mac_to_collocated(u_mac)
+        cavity = grid.name == "cavity"
+        if not cavity:
+            # collocated_to_mac extends the true edge values onto the ports.
+            # Do not blur these traces with the adjacent interior face.
+            observed[..., 0, 0, :] = u_mac[0][..., 0, :]
+            observed[..., 0, -1, :] = u_mac[0][..., -1, :]
+        flux, profile, first, current = self.boundary.calibrate(
+            observed, cond, grid, dt, initial_trace
+        )
+        faces = grid.enforce_bc(u_mac, flux)
+        cells = mac_to_collocated(faces) * grid.fluid_mask
+        scale = torch.maximum(speed.abs(), first.abs().amax(-1)).clamp_min(1e-3)[..., None, None]
+        geometry = _geometry_channels(grid).to(cells)
+        traces = torch.stack((profile, first, current), -2).unsqueeze(-1 if cavity else -2)
+        inputs = torch.cat(
+            (
+                cells / scale.unsqueeze(-3),
+                geometry.expand(*batch, -1, -1, -1),
+                traces * geometry[1] / scale.unsqueeze(-3),
+            ),
+            dim=-3,
+        )
+        pred = self.operator(inputs, cond, grid)
+        if not self._fno:
+            nu = (mu / rho)[..., None, None] + self.sgs_viscosity(pred[..., 2, :, :], scale, grid)
+            lid = profile[..., None] if cavity else None
+            faces = self._transport(faces, flux, grid, dt, speed, nu * grid.fluid_mask, lid)
+        gain = 0.25 * scale * (dt * scale / min(grid.dx, grid.dy)).tanh()
+        delta = gain.unsqueeze(-3) * pred[..., :2, :, :].tanh() * grid.fluid_mask
+        du, dv = collocated_to_mac(delta)
+        tentative = grid.enforce_bc((faces[0] + du, faces[1] + dv), flux)
+        if not cavity:
+            # Match the same net outlet throughput for all three models. In
+            # PxD, outlet faces remain free during the pressure correction.
+            balanced = balance_mac_boundary_flux(tentative, grid)
+            tentative = tuple(
+                torch.where(port, value, old)
+                for port, value, old in zip(grid.outlet, balanced, tentative)
+            )
+        if not self._project:
+            return tentative
+        solver = MaskedEllipticSCF(grid, preconditioner="multigrid")
+        guess = xl_state.step_predict() if xl_state is not None else None
+        state, p = solver.project(tentative, flux, rho.reciprocal()[..., None, None], p_init=guess)
+        if xl_state is not None:
+            xl_state.update(p)
+        return (state, p / dt) if return_pressure else state
+
+
+class UnconstrainedFluidBaselineV3(PxDFluidWorldModelV3):
+    """Identical trace, FiLM U-Net and transport prior with projection disabled."""
+
+    _project = False
+
+
+class FNO2dFluidBaselineV3(PxDFluidWorldModelV3):
+    """Capacity-matched FiLM FNO with the same boundary and geometry features."""
 
     _project = False
     _fno = True
