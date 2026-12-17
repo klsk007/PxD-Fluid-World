@@ -1,4 +1,4 @@
-"""Conditioned 2D fluid world models with differentiable MAC projection."""
+"""Conditioned 2D fluid world models and 3D turbulence dynamics."""
 
 from .cfdbench import (
     CFDBenchCase,
@@ -86,7 +86,7 @@ from .world_model import (
     jacobian_matching_loss,
 )
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 __all__ = [
     "MAC",

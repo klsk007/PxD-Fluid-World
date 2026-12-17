@@ -7,8 +7,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import pxd_fluid_world as fw
-
 
 @pytest.fixture(scope="module")
 def report():
@@ -17,7 +15,7 @@ def report():
 
 
 def test_single_allocation_and_complete_sweep(report):
-    assert report["version"] == fw.__version__ == "0.6.0"
+    assert report["version"] == "0.6.0"
     assert report["mode"] == "gpu"
     env = report["environment"]
     assert env["job"] and env["device"] == "NVIDIA L40" and env["threads"] == 8

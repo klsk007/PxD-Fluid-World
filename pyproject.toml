@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pxd-fluid-world"
-version = "0.6.0"
-description = "Differentiable masked MAC pressure projection and conditioned 2D fluid dynamics"
+version = "0.7.0"
+description = "Differentiable pressure projection and latent dynamics for 2D flows and 3D turbulence"
 requires-python = ">=3.10"
 readme = "README.md"
 dependencies = ["torch", "numpy"]
