@@ -1,1 +1,2 @@
 *.sh text eol=lf
+benchmarks/v090_gpu_benchmark.json text eol=lf

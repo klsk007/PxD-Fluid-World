@@ -36,3 +36,7 @@ benchmarks/v070_*.json.tmp
 benchmarks/v080_smoke_*.json
 benchmarks/v080_*.json.tmp
 v080_code.tar.gz
+.codex_v090_last_message.md
+benchmarks/v090_smoke_*.json
+benchmarks/v090_*.json.tmp
+v090_code.tar.gz

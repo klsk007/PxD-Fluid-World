@@ -86,7 +86,7 @@ from .world_model import (
     jacobian_matching_loss,
 )
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 __all__ = [
     "MAC",

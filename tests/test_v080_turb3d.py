@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 import torch
 
-import pxd_fluid_world as fw
 from pxd_fluid_world.turb3d.dns_channel3d import ChannelDNS, mkm_reference
 from pxd_fluid_world.turb3d.dns_hit3d import CBC_ENERGY, HIT3D
 from pxd_fluid_world.turb3d.latent_world_3d import (
@@ -159,7 +158,7 @@ def report():
 
 
 def test_exclusive_l40_run(report):
-    assert report["version"] == fw.__version__ == "0.8.0"
+    assert report["version"] == "0.8.0"
     assert report["mode"] == "gpu" and report["state_dtype"] == "float64"
     env, watch = report["environment"], report["gpu_watch"]
     assert env["job"] and not env["node"].startswith("login")
