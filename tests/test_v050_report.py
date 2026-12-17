@@ -19,7 +19,7 @@ def report():
 
 def test_allocation_and_solver_cross_product(report):
     assert report["mode"] == "gpu"
-    assert report["version"] == fw.__version__ == "0.5.0"
+    assert report["version"] == "0.5.0"
     env = report["environment"]
     assert env["job"] and env["threads"] == 8 and env["device"] == "NVIDIA L40"
     assert not env["node"].startswith("login")

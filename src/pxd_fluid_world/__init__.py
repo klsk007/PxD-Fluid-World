@@ -21,6 +21,21 @@ from .geometry import (
     make_dam_domain,
     make_tube_domain,
 )
+from .implicit_pimple import (
+    BDFHistory,
+    ImplicitPIMPLEConfig,
+    ImplicitPIMPLESolver,
+    ImplicitStepDiagnostics,
+    XLGuess,
+    linear_guess,
+)
+from .insitu_predictor import (
+    DualInSituAdjointAccelerator,
+    InSituPredictorConfig,
+    InSituStepRecord,
+    InSituVelocityPressurePredictor,
+    ResidualSafeguard,
+)
 from .inverse_sensors import (
     FreeformTomographyConfig,
     FreeformTomographyResult,
@@ -71,10 +86,21 @@ from .world_model import (
     jacobian_matching_loss,
 )
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "MAC",
+    "BDFHistory",
+    "DualInSituAdjointAccelerator",
+    "ImplicitPIMPLEConfig",
+    "ImplicitPIMPLESolver",
+    "ImplicitStepDiagnostics",
+    "InSituPredictorConfig",
+    "InSituStepRecord",
+    "InSituVelocityPressurePredictor",
+    "ResidualSafeguard",
+    "XLGuess",
+    "linear_guess",
     "BrinkmanIMEXRK2",
     "CFDBenchCase",
     "CFDBenchDataset",

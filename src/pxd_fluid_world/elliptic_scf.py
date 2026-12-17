@@ -630,6 +630,10 @@ class MaskedEllipticSCF:
 
     __call__ = project
 
+    def _trial_stage(self):
+        """Optional pair of detached warm starts, tied to one projection's autograd node."""
+        return None
+
 
 class _SternheimerMaskedProjection(torch.autograd.Function):
     """Save the fixed point and coefficients only, independent of iteration count."""
@@ -641,19 +645,30 @@ class _SternheimerMaskedProjection(torch.autograd.Function):
         weights = ax, ay
         level, precond = plan._level, plan._precond
 
-        def correct(u, v, guess=None):
-            dp, count = solver._pcg(-grid.divergence((u, v)), level, precond, guess)
+        def correct(u, v, guess=None, rhs=None):
+            if rhs is None:
+                rhs = -grid.divergence((u, v))
+            dp, count = solver._pcg(rhs, level, precond, guess)
             gx, gy = _ungated_gradient(dp, grid)
             return u - weights[0] * gx, v - weights[1] * gy, dp, count
 
+        ctx.stage = solver._trial_stage()
+        rhs = None
+        if ctx.stage is not None:
+            if p_init is not None:
+                raise ValueError("The trial accelerator owns both initial guesses")
+            rhs = -grid.divergence((x.double(), y.double()))
+            p_init = ctx.stage.guess("forward", rhs, level)
         with solver._timer("primary_pcg_ms"):
-            u, v, p, solver.last_iters = correct(x.double(), y.double(), p_init)
+            u, v, p, solver.last_iters = correct(x.double(), y.double(), p_init, rhs)
         solver.last_refinement_iters = 0
         if x.dtype == torch.float32 or max(grid.nx, grid.ny) > 16:
             # Correct the residual in flux space, before folding dp into p.
             with solver._timer("refinement_ms"):
                 u, v, dp, solver.last_refinement_iters = correct(u.to(x).double(), v.to(y).double())
                 p = p + dp
+        if ctx.stage is not None:
+            ctx.stage.record("forward", p, solver.last_iters, solver.last_refinement_iters)
         ctx.solver = solver
         ctx.level = level
         ctx.precond = precond
@@ -670,8 +685,11 @@ class _SternheimerMaskedProjection(torch.autograd.Function):
         grid = solver.grid
         # For output cotangents (h,q), A lambda = q + D (weights * h).
         rhs = q.double() + grid.divergence((ax * hx, ay * hy))
+        guess = None if ctx.stage is None else ctx.stage.guess("adjoint", rhs, ctx.level)
         with solver._timer("adjoint_pcg_ms"):
-            adjoint, solver.last_adjoint_iters = solver._pcg(rhs, ctx.level, ctx.precond)
+            adjoint, solver.last_adjoint_iters = solver._pcg(rhs, ctx.level, ctx.precond, guess)
+        if ctx.stage is not None:
+            ctx.stage.record("adjoint", adjoint, solver.last_adjoint_iters)
         gx, gy = _ungated_gradient(adjoint, grid)
         dx, dy = hx + gx, hy + gy
         px, py = _ungated_gradient(p, grid)

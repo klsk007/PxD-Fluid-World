@@ -1,454 +1,328 @@
-# PxD-Fluid-World 0.5.0
+# PxD-Fluid-World 0.6.0
 
-[![arXiv](https://img.shields.io/badge/arXiv-2612.24987-b31b1b.svg)](https://arxiv.org/abs/2612.24987)
+[GPU measurements](benchmarks/v060_gpu_benchmark.json) · [Upgrade specification](V060_UPGRADE_SPEC.md) · [v0.5 results and animations](V050_RESULTS.md) · [v0.4](V040_RESULTS.md) · [v0.3](V030_RESULTS.md) · [v0.2](V020_RESULTS.md)
 
-> **Paper**: Xin Chen, *Don't Open the Box: Evolving Matter in Latent Space with Self-Consistent Electro-Atomic World Models*, [arXiv:2612.24987](https://arxiv.org/abs/2612.24987) (2026).
+Can a small network trained during a simulation cut the cost of implicit time stepping and its inverse problem? We measured how much work each initial guess saved and how much time it took to produce. All learned predictors start with empty histories. None see offline data, spin-up examples or another method's training samples.
 
-### Animated Demonstrations
+- **Steady inlet.** On one NVIDIA L40, online ML reduced outer iterations by **16.7%** across 24 cylinder cases. The 1.270× solver-only speedup became **1.182×** after all predictor costs.
+- **Changing inlet.** Online ML gave **1.077×** the speed of Prev. Freezing the network at the start of the shift gave 1.070×. Both recovered to full acceptance.
+- **4D-Var.** Dual ML saved forward and adjoint iterations but lost to Prev-Trial on both grids. Its net speedup against Cold was **1.006× at 64²** and **0.975× at 128²**. Its largest relative gradient error was **3.95 × 10⁻¹⁵**.
 
-#### 1. Hard-Projected `MaskedEllipticSCF` Incompressibility vs. Unprojected Porous Wake Rollout
-![MaskedEllipticSCF hard incompressibility vs unprojected wake rollout](docs/assets/fluid_wake_scf_vs_noscf.gif)
-*Non-convex L-shaped obstacle with $100{:}1$ Brinkman permeability contrast and 24 sparse velocity probes: `MaskedEllipticSCF` maintains machine-precision divergence ($\max|\nabla\cdot\mathbf{u}| \sim 10^{-14}$) and clean wake vortex shedding ($58.4\times$ fewer $256^2$ PCG iterations via cached V-cycle multigrid), whereas omitting the elliptic SCF loop corrupts the wake.*
+Across both cylinder experiments and all strategies, the worst absolute differences from Prev were **1.56 × 10⁻¹⁰ in velocity** and **2.79 × 10⁻¹⁰ in pressure**. Maximum divergence was **3.33 × 10⁻¹⁴**. No solve needed a restart.
 
-#### 2. 24-Probe Blind Obstacle Tomography via Zero-Unroll Sternheimer Adjoints
-![24-probe coarse-to-fine elliptic pressure tomography vs 4-step porous dynamics](docs/assets/fluid_4dvar_tomography.gif)
-*Coarse-to-fine ($16^2 \to 32^2 \to 64^2$) 4D-Var free-form obstacle inversion from 24 noisy downstream probes ($97.9\times$ faster gradients than $4{,}096\text{-D}$ finite differences): instantaneous $t=0$ elliptic pressure projection achieves $\mathrm{IoU} = 0.908$ in $1.7~\mathrm{s}$, outperforming 4-step porous dynamics ($\mathrm{IoU} = 0.365$).*
+## 1 · Cylinder wake at large Courant numbers
 
----
+Across **5,149 paired steps per strategy**, online ML needed 33,586 outer corrections against 40,339 for Prev. Including all online work reduced total wall time from 715.98 s to 605.98 s. The predictor saved time against Prev in all 24 cases. It was the fastest practical strategy in 20. Linear won three cases and XL won one. All 5,005 stationary proposals passed the safeguard. The oracle provides a diagnostic lower bound on solver work.
 
-Which gains in obstacle reconstruction come from the pressure solver, grid resolution and learned dynamics? We tested all three on one NVIDIA L40 using sharp-wall synthetic measurements and differentiable porous inverse models.
+| Start | Outer/step | Fewer (%) | Solve (s) | Wall (s) | Classical | Effective | Wins vs Prev |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prev | 7.83 | 0.0 | 715.87 | 715.98 | 1.000 | 1.000 | 0 |
+| Linear | 7.05 | 10.1 | 632.68 | 633.37 | 1.131 | 1.130 | 22 |
+| XL | 7.70 | 1.7 | 697.44 | 698.59 | 1.026 | 1.025 | 19 |
+| Online | 6.52 | 16.7 | 563.90 | 605.98 | 1.270 | 1.182 | 24 |
+| Oracle | 0.00 | 100.0 | 4.87 | 4.99 | 146.854 | 143.479 | 24 |
 
-- **Pressure solve.** Adaptive multigrid met the <45-iteration target on both 256² bodies. Reusing plans saved 83.3% of variable-coefficient setups and yielded a 1.038× overall speedup at 256².
-- **Learned inversion.** Jacobian matching met the mean viscosity tangent targets (cosine 0.882, norm ratio 0.909). Mean IoU **0.498**, viscosity error **52.3%** and fit time **13.50 s** missed the respective targets of 0.71, <12% and 3–5 s. The 64² PDE was faster and more accurate on all three measures.
-- **Far wake.** MUSCL improved shape overlap and the fit to downstream measurements. Its 76.2% viscosity error exceeded upwind’s 15.8%. A better fit to sparse measurements did not establish viscosity identifiability.
+Totals pool all steps across 24 cases. A win means lower end-to-end wall time in one case. **Classical** speedup divides Prev solver time by the method’s solver time. **Effective** speedup uses the same ratio of full wall times, including model construction, feature assembly, inference, graph capture for the predictor, replay storage, Adam updates, residual checks and fallback. Ratios above 1 favor the method. Each timing covers a single run. Small differences near parity may reflect measurement noise.
 
-[GPU results and figure data](benchmarks/v050_gpu_benchmark.json) · [CPU probe audit](benchmarks/v050_probe_audit.json) · [Upgrade spec](V050_UPGRADE_SPEC.md) · [v0.4.0](V040_RESULTS.md) · [v0.3.0](V030_RESULTS.md) · [v0.2.0](V020_RESULTS.md)
+![Outer iterations and measured speedups by grid, Reynolds number and CFL, with cumulative time and break-even](outputs/v060_insitu_cfl_re_speedup.png)
 
-## 1 · Pressure projection on masked grids
+The time traces show the 256×128, Re 100, CFL 5 case. Several integer-valued curves overlap. Online broke even after eight steps (0.16 cycles). The heatmap covers the full sweep. Positive time saved means that cumulative online wall time has fallen below Prev. We count the first step from which that advantage lasts through the end of the record. A dash indicates no sustained crossover or an inapplicable metric. Median online crossover was 12.5 steps or 0.24 cycles. In seven cases the measured lead began during warm-up, before any network proposal. Those early leads reflect timing variation. They cannot be attributed to learning.
 
-**The 256² iteration cliff is gone in these tests.** With a cold start, multigrid took 24–32 primary iterations at 256². On the variable-coefficient L, the mean fell from 1,870 with Jacobi to 32 with multigrid. Reusing the previous impulse brought that to 29.17 and XL gave the same mean. The choice of preconditioner had the largest effect.
+### Online ML against Prev
 
-[The paired benchmark](benchmarks/solver_v050.py) supplies the same six smoothly varying provisional MAC fields to each method on a masked L and a staggered pair. The unit coefficient is spatially uniform. The 100∶1 case adds a circular patch of α = 0.01 in the fluid. The table reports mean primary PCG iterations including the first cold frame. **J** denotes Jacobi, **MG** a symmetric V-cycle with two pre- and post-smoothing sweeps, **prev** the last converged impulse (Warm-1), and **XL** the extended-Lagrangian predictor. All starts use the same pressure tolerance. Warm starts affect only the primary solve.
+Prev and Online are mean outer corrections per step. Acceptance divides accepted proposals by attempted proposals, excluding the six warm-up steps. The period T is the mean spacing of rising crossings of the wake signal’s mean, linearly interpolated between samples. The probe measures transverse velocity on the centerline two diameters downstream of the cylinder center. St = D / (T Δt U) with U = 1. Break-even cycles equal the break-even step divided by T.
 
-| Grid | Body | α | J cold | J prev | J XL | MG cold | MG prev | MG XL |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64² | L | 1 | 460.00 | 432.00 | 428.83 | 19.00 | 17.33 | 17.00 |
-| 64² | L | 100∶1 | 463.00 | 432.17 | 429.50 | 24.00 | 21.50 | 21.17 |
-| 64² | Pair | 1 | 454.00 | 425.83 | 423.33 | 19.67 | 17.50 | 17.17 |
-| 64² | Pair | 100∶1 | 456.00 | 428.83 | 425.17 | 23.50 | 21.33 | 21.00 |
-| 128² | L | 1 | 929.17 | 869.83 | 862.83 | 22.00 | 20.33 | 20.00 |
-| 128² | L | 100∶1 | 934.00 | 872.67 | 864.17 | 28.00 | 25.33 | 25.00 |
-| 128² | Pair | 1 | 912.50 | 854.00 | 849.50 | 22.00 | 19.50 | 19.17 |
-| 128² | Pair | 100∶1 | 909.67 | 857.67 | 853.00 | 28.00 | 25.33 | 25.00 |
-| 256² | L | 1 | 1862.00 | 1744.33 | 1727.83 | 26.00 | 23.50 | 23.17 |
-| 256² | L | 100∶1 | 1870.00 | 1750.83 | 1733.50 | 32.00 | 29.17 | 29.17 |
-| 256² | Pair | 1 | 1824.17 | 1710.67 | 1700.17 | 24.00 | 21.50 | 21.17 |
-| 256² | Pair | 100∶1 | 1821.33 | 1712.33 | 1708.17 | 32.00 | 28.67 | 28.50 |
-
-The [solver](src/pxd_fluid_world/elliptic_scf.py) coarsens these grids to 16² before the dense bottom solve. At 256² the levels are 256, 128, 64, 32 and 16 cells per side. Each batched PCG entry freezes on convergence. A device-side mask protects inactive denominators, and a count at each eight-iteration boundary recovers the actual iteration count. This removes seven of eight **within-block** host checks. Partial final blocks, initial and final checks and other synchronizations remain. Fewer active iterations need not save a block of work.
-
-The worst float64 divergence was **2.27 × 10⁻¹³** across all 108 sequences. The largest absolute velocity or gradient difference from cached cold Jacobi was 4.18 × 10⁻¹⁴. A separate CUDA graph check changed the coefficient between trials and found zero difference from eager PCG on its two 64² test cases. Replay copies the current coefficients and recurrence state into scratch buffers.
-
-### What caching saved
-
-For variable α, `solver.prepare(alpha)` cut MG builds from six to one per sequence (83.3%). The table shows **milliseconds per frame** averaged over both shapes and all three starts. Ratios divide the rebuild mean by the reuse mean. Setup includes face weights, diagonals, hierarchy construction and the coarse inverse. Total includes primary and refinement solves, differentiation of mean square velocity, the adjoint and measurement overhead.
-
-| Grid | Build setup | Reuse setup | Build total | Reuse total | Setup ratio | Total ratio |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64² | 2.406 | 0.388 | 25.109 | 23.069 | 6.20× | 1.088× |
-| 128² | 2.698 | 0.436 | 41.195 | 38.975 | 6.19× | 1.057× |
-| 256² | 3.080 | 0.515 | 72.378 | 69.718 | 5.98× | 1.038× |
-
-The setup saving translates to a smaller wall-clock gain because PCG dominates. The unit-coefficient hierarchy already persists for a given grid and smoothing count. Peak memory is incremental live CUDA tensor storage above warmed inputs, including retained outputs. These measurements do not establish an eightfold reduction in whole-program memory.
-
-![PCG iteration counts, per-frame solver times and setup savings](outputs/v050_solver_ablation_256.png)
-
-**Figure 1.** (a) Mean primary iterations use one logarithmic color scale, low in pale green and high in navy. (b) Stacked time per variable-α 256² frame averages both masks. The horizontal scales differ. Gold indicates setup, blue primary, light blue refinement, teal adjoint and gray remaining work. (c) Per-frame MG timings and ratios average all starts and both bodies.
-
-<details>
-<summary>All 108 timed sequences, with component totals and peak memory</summary>
-
-Each row covers six forward and six backward projections. Times are synchronized sequence totals in ms, with graph capture and warm-up excluded. Build prepares a plan on each call. Reuse prepares once. Uniform MG uses its grid cache in both. The JSON also records all per-frame iteration counts.
-
-| Grid | Body | α | PC | Start | Plan | Setup | Primary | Refine | Adjoint | Total | MiB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64² | L | 1 | J | Cold | Reuse | 0.35 | 170.63 | 11.40 | 154.82 | 348.44 | 1.37 |
-| 64² | L | 1 | J | Warm-1 | Reuse | 0.37 | 161.23 | 11.37 | 154.95 | 339.26 | 1.40 |
-| 64² | L | 1 | J | XL | Reuse | 0.36 | 159.96 | 11.28 | 154.29 | 336.69 | 1.43 |
-| 64² | L | 1 | MG | Cold | Reuse | 0.35 | 52.58 | 22.69 | 51.85 | 135.33 | 1.37 |
-| 64² | L | 1 | MG | Cold | Build | 2.22 | 52.76 | 22.87 | 51.91 | 138.57 | 1.50 |
-| 64² | L | 1 | MG | Warm-1 | Reuse | 0.36 | 52.82 | 22.36 | 51.55 | 135.49 | 1.40 |
-| 64² | L | 1 | MG | Warm-1 | Build | 2.07 | 52.59 | 22.27 | 51.26 | 136.41 | 1.50 |
-| 64² | L | 1 | MG | XL | Reuse | 0.33 | 52.09 | 22.28 | 51.26 | 134.36 | 1.43 |
-| 64² | L | 1 | MG | XL | Build | 2.08 | 50.17 | 22.30 | 51.32 | 134.41 | 1.56 |
-| 64² | L | 100∶1 | J | Cold | Reuse | 0.38 | 169.90 | 11.33 | 157.02 | 349.14 | 1.52 |
-| 64² | L | 100∶1 | J | Warm-1 | Reuse | 0.42 | 161.15 | 11.24 | 156.92 | 339.49 | 1.55 |
-| 64² | L | 100∶1 | J | XL | Reuse | 0.37 | 160.05 | 11.44 | 157.46 | 340.14 | 1.58 |
-| 64² | L | 100∶1 | MG | Cold | Reuse | 2.38 | 52.99 | 22.68 | 51.98 | 138.76 | 2.32 |
-| 64² | L | 100∶1 | MG | Cold | Build | 13.94 | 52.72 | 22.73 | 51.99 | 150.33 | 4.10 |
-| 64² | L | 100∶1 | MG | Warm-1 | Reuse | 2.24 | 53.01 | 22.64 | 51.60 | 137.57 | 2.32 |
-| 64² | L | 100∶1 | MG | Warm-1 | Build | 17.52 | 53.38 | 22.76 | 52.03 | 154.61 | 4.10 |
-| 64² | L | 100∶1 | MG | XL | Reuse | 2.40 | 53.30 | 22.80 | 51.80 | 138.64 | 2.32 |
-| 64² | L | 100∶1 | MG | XL | Build | 13.71 | 52.88 | 22.61 | 52.09 | 150.38 | 4.16 |
-| 64² | Pair | 1 | J | Cold | Reuse | 0.35 | 166.97 | 9.89 | 151.64 | 338.81 | 1.37 |
-| 64² | Pair | 1 | J | Warm-1 | Reuse | 0.39 | 157.68 | 10.38 | 150.91 | 329.65 | 1.40 |
-| 64² | Pair | 1 | J | XL | Reuse | 0.37 | 156.01 | 9.66 | 150.74 | 326.43 | 1.43 |
-| 64² | Pair | 1 | MG | Cold | Reuse | 0.34 | 52.19 | 22.34 | 51.38 | 134.13 | 1.37 |
-| 64² | Pair | 1 | MG | Cold | Build | 2.20 | 53.03 | 22.96 | 52.13 | 139.37 | 1.50 |
-| 64² | Pair | 1 | MG | Warm-1 | Reuse | 0.36 | 53.79 | 23.17 | 52.20 | 138.40 | 1.40 |
-| 64² | Pair | 1 | MG | Warm-1 | Build | 2.10 | 52.94 | 22.76 | 51.58 | 137.79 | 1.50 |
-| 64² | Pair | 1 | MG | XL | Reuse | 0.33 | 50.31 | 22.32 | 51.63 | 133.06 | 1.43 |
-| 64² | Pair | 1 | MG | XL | Build | 2.09 | 50.50 | 22.51 | 51.43 | 135.07 | 1.56 |
-| 64² | Pair | 100∶1 | J | Cold | Reuse | 0.36 | 167.58 | 11.20 | 154.61 | 344.91 | 1.52 |
-| 64² | Pair | 100∶1 | J | Warm-1 | Reuse | 0.36 | 158.21 | 9.31 | 154.70 | 333.44 | 1.55 |
-| 64² | Pair | 100∶1 | J | XL | Reuse | 0.50 | 157.20 | 9.80 | 154.65 | 332.97 | 1.58 |
-| 64² | Pair | 100∶1 | MG | Cold | Reuse | 2.43 | 52.66 | 22.51 | 51.88 | 137.68 | 2.32 |
-| 64² | Pair | 100∶1 | MG | Cold | Build | 13.72 | 52.33 | 22.59 | 51.75 | 148.55 | 4.10 |
-| 64² | Pair | 100∶1 | MG | Warm-1 | Reuse | 2.29 | 53.93 | 23.07 | 52.28 | 140.48 | 2.32 |
-| 64² | Pair | 100∶1 | MG | Warm-1 | Build | 14.08 | 53.32 | 22.82 | 52.03 | 151.20 | 4.10 |
-| 64² | Pair | 100∶1 | MG | XL | Reuse | 2.23 | 52.87 | 22.48 | 51.46 | 137.34 | 2.32 |
-| 64² | Pair | 100∶1 | MG | XL | Build | 13.64 | 52.69 | 22.42 | 51.51 | 148.86 | 4.16 |
-| 128² | L | 1 | J | Cold | Reuse | 0.41 | 410.16 | 27.26 | 363.72 | 814.17 | 5.42 |
-| 128² | L | 1 | J | Warm-1 | Reuse | 0.39 | 385.82 | 27.54 | 363.58 | 791.98 | 5.54 |
-| 128² | L | 1 | J | XL | Reuse | 0.39 | 381.49 | 29.36 | 363.83 | 790.60 | 5.67 |
-| 128² | L | 1 | MG | Cold | Reuse | 0.39 | 83.44 | 34.64 | 82.55 | 210.04 | 5.42 |
-| 128² | L | 1 | MG | Cold | Build | 2.11 | 82.53 | 34.36 | 81.79 | 209.63 | 5.95 |
-| 128² | L | 1 | MG | Warm-1 | Reuse | 0.35 | 83.20 | 34.07 | 81.88 | 208.16 | 5.54 |
-| 128² | L | 1 | MG | Warm-1 | Build | 2.14 | 83.11 | 34.37 | 81.84 | 210.43 | 5.95 |
-| 128² | L | 1 | MG | XL | Reuse | 0.35 | 84.29 | 35.04 | 82.82 | 212.53 | 5.67 |
-| 128² | L | 1 | MG | XL | Build | 2.28 | 84.21 | 34.69 | 82.33 | 212.88 | 6.20 |
-| 128² | L | 100∶1 | J | Cold | Reuse | 0.38 | 410.47 | 26.88 | 370.81 | 822.50 | 6.04 |
-| 128² | L | 100∶1 | J | Warm-1 | Reuse | 0.41 | 384.46 | 30.46 | 370.78 | 799.69 | 6.16 |
-| 128² | L | 100∶1 | J | XL | Reuse | 0.42 | 380.18 | 29.49 | 369.73 | 792.54 | 6.29 |
-| 128² | L | 100∶1 | MG | Cold | Reuse | 2.62 | 107.71 | 35.00 | 82.74 | 237.26 | 7.37 |
-| 128² | L | 100∶1 | MG | Cold | Build | 16.50 | 107.88 | 35.28 | 83.14 | 252.30 | 9.23 |
-| 128² | L | 100∶1 | MG | Warm-1 | Reuse | 2.57 | 104.02 | 34.80 | 82.43 | 232.65 | 7.49 |
-| 128² | L | 100∶1 | MG | Warm-1 | Build | 16.65 | 104.03 | 34.66 | 82.76 | 247.96 | 9.23 |
-| 128² | L | 100∶1 | MG | XL | Reuse | 2.69 | 100.65 | 34.78 | 82.94 | 231.43 | 7.62 |
-| 128² | L | 100∶1 | MG | XL | Build | 15.99 | 99.66 | 34.68 | 82.69 | 243.03 | 9.48 |
-| 128² | Pair | 1 | J | Cold | Reuse | 0.43 | 401.03 | 22.65 | 360.31 | 797.33 | 5.42 |
-| 128² | Pair | 1 | J | Warm-1 | Reuse | 0.41 | 375.63 | 23.91 | 359.63 | 772.41 | 5.54 |
-| 128² | Pair | 1 | J | XL | Reuse | 0.42 | 374.30 | 23.16 | 360.74 | 771.41 | 5.67 |
-| 128² | Pair | 1 | MG | Cold | Reuse | 0.35 | 83.20 | 34.32 | 82.54 | 209.79 | 5.42 |
-| 128² | Pair | 1 | MG | Cold | Build | 2.21 | 83.01 | 34.82 | 82.87 | 212.45 | 5.95 |
-| 128² | Pair | 1 | MG | Warm-1 | Reuse | 0.34 | 83.80 | 34.42 | 82.80 | 211.29 | 5.54 |
-| 128² | Pair | 1 | MG | Warm-1 | Build | 2.21 | 83.55 | 34.41 | 82.51 | 212.33 | 5.95 |
-| 128² | Pair | 1 | MG | XL | Reuse | 0.40 | 83.82 | 34.58 | 82.43 | 211.57 | 5.67 |
-| 128² | Pair | 1 | MG | XL | Build | 2.28 | 83.73 | 34.48 | 82.42 | 212.88 | 6.20 |
-| 128² | Pair | 100∶1 | J | Cold | Reuse | 0.48 | 399.29 | 20.23 | 362.71 | 794.99 | 6.04 |
-| 128² | Pair | 100∶1 | J | Warm-1 | Reuse | 0.42 | 377.48 | 23.28 | 364.00 | 777.66 | 6.16 |
-| 128² | Pair | 100∶1 | J | XL | Reuse | 0.41 | 376.25 | 23.36 | 364.87 | 780.77 | 6.29 |
-| 128² | Pair | 100∶1 | MG | Cold | Reuse | 2.59 | 107.59 | 34.71 | 82.77 | 236.79 | 7.37 |
-| 128² | Pair | 100∶1 | MG | Cold | Build | 16.15 | 107.31 | 34.96 | 83.02 | 251.52 | 9.23 |
-| 128² | Pair | 100∶1 | MG | Warm-1 | Reuse | 2.58 | 104.96 | 34.77 | 82.54 | 234.17 | 7.49 |
-| 128² | Pair | 100∶1 | MG | Warm-1 | Build | 16.24 | 103.93 | 34.61 | 82.86 | 247.44 | 9.23 |
-| 128² | Pair | 100∶1 | MG | XL | Reuse | 2.65 | 100.38 | 35.19 | 83.22 | 230.79 | 7.62 |
-| 128² | Pair | 100∶1 | MG | XL | Build | 15.59 | 99.20 | 34.29 | 82.34 | 240.78 | 9.48 |
-| 256² | L | 1 | J | Cold | Reuse | 0.48 | 1400.26 | 119.14 | 1230.08 | 2767.69 | 21.58 |
-| 256² | L | 1 | J | Warm-1 | Reuse | 0.43 | 1314.06 | 113.00 | 1231.71 | 2677.71 | 22.08 |
-| 256² | L | 1 | J | XL | Reuse | 0.46 | 1300.28 | 118.27 | 1230.56 | 2671.48 | 22.58 |
-| 256² | L | 1 | MG | Cold | Reuse | 0.38 | 174.92 | 53.54 | 134.43 | 374.24 | 21.58 |
-| 256² | L | 1 | MG | Cold | Build | 2.41 | 175.13 | 54.33 | 134.50 | 376.88 | 23.70 |
-| 256² | L | 1 | MG | Warm-1 | Reuse | 0.38 | 141.47 | 53.17 | 133.37 | 338.18 | 22.08 |
-| 256² | L | 1 | MG | Warm-1 | Build | 2.40 | 141.64 | 53.31 | 133.97 | 341.82 | 23.70 |
-| 256² | L | 1 | MG | XL | Reuse | 0.40 | 142.89 | 54.04 | 134.31 | 341.94 | 22.58 |
-| 256² | L | 1 | MG | XL | Build | 2.31 | 142.10 | 54.85 | 133.78 | 343.55 | 24.70 |
-| 256² | L | 100∶1 | J | Cold | Reuse | 0.65 | 1404.49 | 104.44 | 1252.91 | 2778.26 | 24.08 |
-| 256² | L | 100∶1 | J | Warm-1 | Reuse | 0.41 | 1317.27 | 110.19 | 1255.02 | 2699.30 | 24.58 |
-| 256² | L | 100∶1 | J | XL | Reuse | 0.43 | 1305.40 | 113.01 | 1252.72 | 2689.08 | 25.08 |
-| 256² | L | 100∶1 | MG | Cold | Reuse | 3.16 | 175.89 | 54.54 | 174.96 | 418.63 | 27.92 |
-| 256² | L | 100∶1 | MG | Cold | Build | 18.51 | 175.55 | 55.70 | 174.80 | 436.12 | 33.89 |
-| 256² | L | 100∶1 | MG | Warm-1 | Reuse | 3.21 | 176.71 | 54.18 | 175.44 | 421.15 | 28.42 |
-| 256² | L | 100∶1 | MG | Warm-1 | Build | 19.33 | 176.23 | 54.12 | 174.91 | 436.79 | 33.89 |
-| 256² | L | 100∶1 | MG | XL | Reuse | 2.94 | 175.99 | 54.24 | 175.27 | 419.88 | 28.92 |
-| 256² | L | 100∶1 | MG | XL | Build | 18.44 | 176.05 | 54.26 | 174.76 | 434.91 | 34.89 |
-| 256² | Pair | 1 | J | Cold | Reuse | 0.44 | 1373.27 | 82.69 | 1214.46 | 2688.45 | 21.58 |
-| 256² | Pair | 1 | J | Warm-1 | Reuse | 0.41 | 1287.42 | 93.40 | 1213.40 | 2611.62 | 22.08 |
-| 256² | Pair | 1 | J | XL | Reuse | 0.47 | 1277.89 | 91.41 | 1212.10 | 2597.68 | 22.58 |
-| 256² | Pair | 1 | MG | Cold | Reuse | 0.38 | 135.26 | 54.16 | 134.53 | 335.09 | 21.58 |
-| 256² | Pair | 1 | MG | Cold | Build | 2.28 | 134.86 | 53.82 | 133.67 | 334.37 | 23.70 |
-| 256² | Pair | 1 | MG | Warm-1 | Reuse | 0.38 | 135.87 | 53.95 | 134.32 | 334.56 | 22.08 |
-| 256² | Pair | 1 | MG | Warm-1 | Build | 2.24 | 134.67 | 53.16 | 133.53 | 333.41 | 23.70 |
-| 256² | Pair | 1 | MG | XL | Reuse | 0.38 | 134.88 | 53.46 | 134.14 | 333.04 | 22.58 |
-| 256² | Pair | 1 | MG | XL | Build | 2.50 | 136.37 | 54.61 | 135.19 | 339.37 | 24.70 |
-| 256² | Pair | 100∶1 | J | Cold | Reuse | 0.50 | 1368.08 | 81.30 | 1230.12 | 2696.23 | 24.08 |
-| 256² | Pair | 100∶1 | J | Warm-1 | Reuse | 0.41 | 1289.44 | 88.84 | 1229.60 | 2624.94 | 24.58 |
-| 256² | Pair | 100∶1 | J | XL | Reuse | 0.42 | 1284.76 | 87.02 | 1231.15 | 2620.46 | 25.08 |
-| 256² | Pair | 100∶1 | MG | Cold | Reuse | 3.02 | 174.87 | 53.51 | 174.30 | 416.03 | 27.92 |
-| 256² | Pair | 100∶1 | MG | Cold | Build | 18.24 | 175.62 | 54.02 | 174.80 | 434.18 | 33.89 |
-| 256² | Pair | 100∶1 | MG | Warm-1 | Reuse | 3.14 | 176.47 | 53.98 | 175.14 | 419.44 | 28.42 |
-| 256² | Pair | 100∶1 | MG | Warm-1 | Build | 18.61 | 175.54 | 53.90 | 174.95 | 433.69 | 33.89 |
-| 256² | Pair | 100∶1 | MG | XL | Reuse | 3.07 | 175.07 | 53.46 | 173.89 | 414.70 | 28.92 |
-| 256² | Pair | 100∶1 | MG | XL | Build | 17.75 | 174.71 | 53.33 | 173.88 | 429.93 | 34.89 |
-
-</details>
-
-## 2 · Equal-resolution 4D-Var controls
-
-**Coarsening accounts for the timing advantage over the 128² PDE.** At 64² the projected JM network took 15% longer than the PDE. It improved the viscosity tangent norm ratio from 0.574 to 0.909, yet returned a larger viscosity error on three of four shapes. The MSE-only network had better IoU than JM on every shape. All five optimized methods had worse mean viscosity error than the fixed starting guess of 15.42%.
-
-No SCF achieved the best mean overlap and shortest optimized fit. Its peak divergence was about 121 and its strict wake velocity RMSE was the largest among the fitted models. The fine PDE had the smallest mean wake errors. The maps show false positives near the inlet for the bar and L, and several projected fits miss much of the downstream member of the pair.
-
-### Four-case means
-
-| Method | IoU | Dice | Chamfer | Vel. | Curl | U % | μ % | Cos. | Ratio | Div. | s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Fixed-Init | 0.0000 | 0.0000 | — | 0.06751 | 0.9674 | 4.76 | 15.42 | 0.8063 | 0.5020 | 2.94e-14 | 0.10 |
-| Fine PDE | 0.5352 | 0.6900 | 2.0897 | 0.00668 | 0.4328 | 0.34 | 27.05 | 0.8842 | 0.8988 | 8.53e-14 | 33.96 |
-| Coarse PDE | 0.5245 | 0.6805 | 2.1221 | 0.00935 | 0.8245 | 0.29 | 20.23 | 0.8699 | 0.5736 | 4.26e-14 | 11.73 |
-| PxD JM | 0.4984 | 0.6504 | 2.1444 | 0.01199 | 0.7530 | 0.53 | 52.28 | 0.8817 | 0.9088 | 4.26e-14 | 13.50 |
-| PxD MSE | 0.5210 | 0.6723 | 2.0347 | 0.00827 | 0.4417 | 0.18 | 27.78 | 0.8094 | 0.6046 | 4.26e-14 | 13.49 |
-| No SCF | 0.6806 | 0.8067 | 1.7026 | 0.03194 | 1.1956 | 2.17 | 21.48 | 0.8565 | 0.7174 | 1.21e+02 | 5.27 |
-
-Each body contributes equally. **Vel.** and **Curl** are strict wake RMSE, **U %** and **μ %** are absolute relative errors, **Div.** is the maximum absolute native MAC divergence over all cases, and **s** is mean synchronized time per case. **Cos.** and **Ratio** compare viscosity tangents as defined below. Chamfer is measured in coarse cells. A blank mask has undefined boundary distance, shown as a dash.
-
-![Sharp and reconstructed obstacles, vorticity and metrics for every inverse engine](outputs/v050_equal_res_4dvar_matrix.png)
-
-**Figure 2.** (a) Each row gives a different held-out shape, final vorticity and fitted intersection over union (IoU). The grid labels describe the native mask. Vorticity is on the common 64² grid. (b) The green row marks Jacobian matching (JM). Metrics are four-case means except for peak divergence. Costs include a separate amortized estimate.
-
-<details>
-<summary>All 24 holdout evaluations</summary>
-
-| Body | Method | IoU | Dice | Chamfer | Vel. | Curl | U % | μ % | Cos. | Ratio | Div. | s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| disk | Fixed-Init | 0.0000 | 0.0000 | — | 0.03199 | 0.7204 | 4.17 | 6.67 | 0.8581 | 0.5803 | 2.94e-14 | 0.11 |
-| disk | Fine PDE | 0.6429 | 0.7826 | 1.1464 | 0.00430 | 0.4226 | 0.06 | 27.37 | 0.9358 | 0.9221 | 5.68e-14 | 32.50 |
-| disk | Coarse PDE | 0.6122 | 0.7595 | 1.2383 | 0.00904 | 0.9284 | 0.04 | 13.62 | 0.9263 | 0.5812 | 3.91e-14 | 11.49 |
-| disk | PxD JM | 0.6531 | 0.7901 | 1.1083 | 0.01192 | 1.0888 | 0.32 | 79.23 | 0.9332 | 0.9468 | 4.26e-14 | 13.53 |
-| disk | PxD MSE | 0.6633 | 0.7975 | 1.0702 | 0.00399 | 0.3422 | 0.16 | 37.46 | 0.8840 | 0.6103 | 4.00e-14 | 13.43 |
-| disk | No SCF | 0.7818 | 0.8776 | 0.6379 | 0.00799 | 0.6480 | 0.44 | 5.90 | 0.9114 | 0.7202 | 7.01e+01 | 5.30 |
-| bar | Fixed-Init | 0.0000 | 0.0000 | — | 0.06117 | 1.3903 | 6.54 | 15.79 | 0.8007 | 0.4033 | 2.94e-14 | 0.10 |
-| bar | Fine PDE | 0.5611 | 0.7189 | 3.0693 | 0.00546 | 0.1543 | 0.68 | 6.93 | 0.8879 | 0.8876 | 6.04e-14 | 35.10 |
-| bar | Coarse PDE | 0.5389 | 0.7004 | 3.1358 | 0.01257 | 1.1610 | 0.74 | 6.59 | 0.8653 | 0.5921 | 4.26e-14 | 11.96 |
-| bar | PxD JM | 0.5424 | 0.7033 | 3.0014 | 0.00620 | 0.1895 | 0.65 | 1.73 | 0.8808 | 0.9302 | 4.26e-14 | 13.45 |
-| bar | PxD MSE | 0.5828 | 0.7364 | 2.6724 | 0.00525 | 0.3749 | 0.18 | 18.64 | 0.7787 | 0.6230 | 4.26e-14 | 13.48 |
-| bar | No SCF | 0.5591 | 0.7172 | 3.9507 | 0.06661 | 2.1514 | 3.08 | 32.54 | 0.8478 | 0.7571 | 1.21e+02 | 5.29 |
-| L | Fixed-Init | 0.0000 | 0.0000 | — | 0.09057 | 0.6243 | 1.96 | 33.33 | 0.7616 | 0.5159 | 2.94e-14 | 0.10 |
-| L | Fine PDE | 0.5856 | 0.7386 | 2.2482 | 0.00987 | 0.5486 | 0.49 | 42.04 | 0.8318 | 0.8778 | 8.53e-14 | 35.88 |
-| L | Coarse PDE | 0.6092 | 0.7571 | 2.2020 | 0.00823 | 0.4533 | 0.37 | 40.13 | 0.8190 | 0.5326 | 3.82e-14 | 12.03 |
-| L | PxD JM | 0.5483 | 0.7082 | 2.2022 | 0.02154 | 1.0305 | 0.83 | 84.85 | 0.8306 | 0.8242 | 4.26e-14 | 13.52 |
-| L | PxD MSE | 0.5543 | 0.7133 | 2.2645 | 0.01911 | 0.5408 | 0.28 | 28.36 | 0.7502 | 0.5765 | 3.20e-14 | 13.53 |
-| L | No SCF | 0.6407 | 0.7810 | 1.5180 | 0.03577 | 0.5391 | 4.22 | 19.76 | 0.8013 | 0.6813 | 1.21e+02 | 5.35 |
-| twins | Fixed-Init | 0.0000 | 0.0000 | — | 0.08632 | 1.1346 | 6.38 | 5.88 | 0.8046 | 0.5086 | 2.94e-14 | 0.10 |
-| twins | Fine PDE | 0.3514 | 0.5200 | 1.8951 | 0.00709 | 0.6055 | 0.12 | 31.85 | 0.8811 | 0.9078 | 5.68e-14 | 32.37 |
-| twins | Coarse PDE | 0.3378 | 0.5051 | 1.9123 | 0.00754 | 0.7551 | 0.01 | 20.56 | 0.8688 | 0.5883 | 3.55e-14 | 11.45 |
-| twins | PxD JM | 0.2500 | 0.4000 | 2.2658 | 0.00832 | 0.7034 | 0.33 | 43.31 | 0.8822 | 0.9340 | 3.91e-14 | 13.51 |
-| twins | PxD MSE | 0.2838 | 0.4421 | 2.1316 | 0.00472 | 0.5091 | 0.08 | 26.65 | 0.8248 | 0.6085 | 3.64e-14 | 13.52 |
-| twins | No SCF | 0.7410 | 0.8512 | 0.7039 | 0.01738 | 1.4437 | 0.94 | 27.73 | 0.8656 | 0.7111 | 7.86e+01 | 5.12 |
-
-</details>
-
-### Matched inputs and optimization
-
-- **Measurements.** A sharp 128² MAC oracle projects both stages of a midpoint RK2 scheme with conservative MUSCL transport. Each case uses four snapshots separated by 0.17/64, two sharp steps per snapshot. All methods receive identical noisy velocity series at 24 physical sites (σ = 0.002), verified by the stored observation hashes. Staggered velocities are interpolated before restriction. Near-body measurements include a disk probe whose interpolation stencil touches zero-velocity wall faces.
-- **Holdouts.** Disk (U = 0.96, μ = 0.0015), tilted bar (1.07, 0.0019), L (1.02, 0.0012) and staggered pair (0.94, 0.0017). The 36 training masks are distinct from all four. These are new geometries in familiar shape families. Neither field labels nor true parameters enter the fits.
-- **Control.** Fixed-Init evaluates the blank 64² PDE once, with U = 1, μ = 0.0016 and all logits at 4. Every optimized method starts there and fits 4,096 logits plus both conditions. Each 128² PDE logit covers a 2 × 2 block. The fine PDE takes two half-steps per observation and all 64² engines take one step. Comparing the coarse PDE with PxD isolates the learned correction at equal resolution. Fine versus coarse changes spatial and temporal resolution together.
-- **Budget.** Each fit uses 48 geometry updates from probe MSE plus mean TV, solid fraction and late binarity penalties weighted by 0.06, 0.006 and up to 0.1. Adam starts at 1 with cosine decay. A narrowing Gaussian smooths the gradient, then the update directions progress through 16², 32² and 64² grids. A separate damped Gauss–Newton solve updates (log U, log μ) every six iterations using two batched forward differences of size 0.002. The log scales are 0.12 and 0.35, with damping 0.7 and box bounds [0.5, 1.4] and [0.0004, 0.003]. A final forward pass scores the last iterate.
-- **Scoring.** Measurements use a unit square, unit density, uniform inflow, no-slip sides and a pressure outlet. A cell is solid at ≥50% occupancy. On the common 64² grid Dice is twice intersection over total area. Chamfer averages both directed mean Euclidean distances between four-neighbor boundaries in coarse cells. Face-flux restriction precedes cell averaging and differentiation. Strict wake errors cover all frames and y at x ≥ 0.625, downstream of all true bodies. Velocity combines both components. Vorticity is ∂v/∂x − ∂u/∂y. Peak divergence covers post-substep states including condition trials, excluding intermediate RK stages and initialization except in the projection-only control.
-
-### What the networks learn
-
-[Training](benchmarks/training_v050.py) uses the same initial weights, geometry batches, architecture and update schedule across the three networks. Each has 28,884 parameters, 16 channels and three Fourier modes. The learned correction adds advective and viscosity-scaled rates at both explicit stages. No SCF shares the weighted projected initialization and the JM loss but omits the pressure projections during evolution. MSE-only uses the projected V5 architecture with no tangent term.
-
-Each batch contains four geometries. The schedule uses 64 one-step, 40 two-step and 24 four-step updates. Adam decays from 0.001 to 0.00006, with gradient norm clipped to 1. MAC states are float64 and the network is float32. Sharp training conditions span U ∈ [0.85, 1.15] and μ ∈ [0.001, 0.0022].
-
-JM adds 0.003 times the mean relative squared tangent error, normalized separately for each sample and direction. Centered differences at ±0.01 perturb log μ, log U and geometry α along seeded random signs on fractional interface cells. Sharp 128² trajectories supply the state and both condition responses. A hard raster has no useful infinitesimal geometry derivative, so the α target uses a differentiable 128² porous solver with the same prolonged geometry. The loss differentiates through paired forward calls using first-order implicit adjoints.
-
-### Full-field and probe sensitivities
-
-The GPU cosine and norm ratio use the full space-time cell-velocity derivative with respect to log μ, compared with conservatively restricted sharp truth. Each fitted engine is evaluated at the same true conditions and coarse solid fractions, separately from its optimized estimate. Fixed-Init evaluates its blank starting state, so its tangent has a different evaluation point. A ratio of one means equal tangent norms.
-
-The [local CPU replay](benchmarks/audit_v050.py) checks all 24 evaluations with eager PCG. The maximum absolute differences from GPU measurements were 4.90 × 10⁻⁶ for field cosine, 7.55 × 10⁻⁶ for norm ratio, 2.36 × 10⁻⁹ for velocity RMSE and 2.63 × 10⁻⁷ for curl RMSE. Replay uses the saved α maps rounded to seven decimals and the corresponding network checkpoints.
-
-At the 24 native probe sites, the JM cosine falls from 0.882 to 0.753. A 0.1 change in log μ at fixed true geometry would produce a first-order RMS signal of roughly 0.00081–0.00141 across these cases, below the 0.002 per-component noise scale. Correlated responses across sites and times can still carry information. These local sensitivity scores alone cannot resolve ambiguity between geometry and viscosity.
-
-| CPU probe comparison | Cosine | Norm ratio |
-| --- | ---: | ---: |
-| Fixed-Init | 0.0078 | 0.1513 |
-| Fine PDE | 0.9072 | 0.6381 |
-| Coarse PDE | 0.7894 | 0.4253 |
-| PxD JM | 0.7530 | 0.7035 |
-| PxD MSE | 0.4131 | 0.6898 |
-| No SCF | 0.8081 | 0.7030 |
-
-### Online and amortized costs
-
-| Method | Four online | Labels | Training | Total | Per case |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Fixed-Init | 0.41 | 0.00 | 0.00 | 0.41 | 0.10 |
-| Fine PDE | 135.85 | 0.00 | 0.00 | 135.85 | 33.96 |
-| Coarse PDE | 46.92 | 0.00 | 0.00 | 46.92 | 11.73 |
-| PxD JM | 54.00 | 60.83 | 24.99 | 139.82 | 34.96 |
-| PxD MSE | 53.97 | 27.09 | 18.61 | 99.67 | 24.92 |
-| No SCF | 21.06 | 60.83 | 7.89 | 89.78 | 22.44 |
-
-All times are seconds. Online timings include optimizer setup, trial-specific graph setup, Gauss–Newton trials and final evaluation. They exclude generating the test observations and scoring. Each model is charged its own state data and, where applicable, tangent labels as if trained separately. The measured run shares labels. The per-case column divides the standalone total by four. Fixed-Init time covers a single evaluation per case.
-
-The 2.52× online speedup of JM over the fine PDE disappears at four cases after charging 27.09 s for state labels, 33.74 s for tangent labels and 24.99 s for training. The JM total is 139.82 s against 135.85 s for the fine PDE and 46.92 s for the coarse PDE. These single-run times include two projected IMEX stages per substep and extra condition trials. The 10.30 s V4 figure used a different integrator, initialization and optimizer, so it provides historical context only.
-
-## 3 · Downstream sensing and independent noise
-
-### A. Joint recovery from 50 far-wake frames
-
-MUSCL reduced final probe MSE from 1.523 × 10⁻⁴ to 6.079 × 10⁻⁵ and improved IoU and strict wake curl RMSE. Both fits placed the disk too far upstream. Both recovered U to within 0.4%. **The inferred viscosity was less accurate with MUSCL** and its 76.23% error also exceeded the 45.45% error at initialization. Reduced numerical diffusion alone was insufficient here.
-
-| Scheme | x | y | Radius | U | μ × 10³ | U % | μ % | IoU | Dice | Chamfer | Vel. | Curl | Div. | s |
+| Grid | Re | CFL | Steps | Peak CFL | T (steps) | St | Prev | Online | Fewer (%) | Accept (%) | Classical | Effective | Break-even step | Cycles |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| upwind | 0.27727 | 0.46037 | 0.07547 | 1.05395 | 1.27396 | 0.38 | 15.81 | 0.4783 | 0.6471 | 1.7873 | 0.01124 | 1.0921 | 3.20e-14 | 52.29 |
-| muscl | 0.28306 | 0.45669 | 0.07978 | 1.04690 | 1.93852 | 0.30 | 76.23 | 0.5431 | 0.7039 | 1.5483 | 0.01492 | 0.8831 | 3.11e-14 | 57.53 |
-
-The true disk has center (0.32, 0.46), radius 0.087, U = 1.05 and μ = 0.0011. Both runs start at (0.27, 0.51), radius 0.072, U = 0.92 and μ = 0.0016. The 16 probes use four x positions from 0.556 to 0.884 and four y positions from 0.349 to 0.593. Both schemes fit exactly the same σ = 0.002 measurements from a sharp **256² MUSCL** trajectory. One 64² observation interval of 0.30/64 contains eight fine steps. This gives 400 fine steps over 0.234375 time units.
-
-The inverse changes only the conservative advection reconstruction. Both use IMEX-RK2, with eight updates on each prefix of 10, 25 and 50 observations. Geometry is a three-parameter disk, with initial Adam rate 0.012. Condition updates occur every second trial. Checkpointing in blocks of ten intervals preserves the full active time derivative. The window spans about 1.41 diameters of bulk travel. One transient on one disk cannot demonstrate unique parameter recovery or periodic shedding.
-
-### B. How much shape information is present at initialization?
-
-**Projection alone recovered more of each shape at every noise level.** Across σ, mean IoU ranged from 0.539 to 0.561 for the L and 0.908 to 0.911 for the pair at t = 0. With four dynamics snapshots, the ranges were 0.394–0.400 and 0.368–0.374. For the L, the projection estimate also showed greater variation at the highest noise level (SD 0.049). This supports a substantial role for the initial pressure field in this short-window problem.
-
-| Body | σ | Data | IoU | Dice | Chamfer | Vel. | Curl | s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| L | 0.001 | dynamics | 0.3944 ± 0.0007 | 0.5657 ± 0.0008 | 4.2237 ± 0.0311 | 0.02053 ± 0.00007 | 1.5639 ± 0.0010 | 14.33 ± 0.02 |
-| L | 0.001 | projection | 0.5598 ± 0.0037 | 0.7178 ± 0.0030 | 2.7350 ± 0.0621 | 0.03128 ± 0.00122 | 1.1075 ± 0.0152 | 1.83 ± 0.01 |
-| L | 0.005 | dynamics | 0.3970 ± 0.0023 | 0.5684 ± 0.0024 | 4.1693 ± 0.0416 | 0.02051 ± 0.00025 | 1.5619 ± 0.0013 | 14.31 ± 0.05 |
-| L | 0.005 | projection | 0.5609 ± 0.0085 | 0.7187 ± 0.0070 | 2.7815 ± 0.1297 | 0.03170 ± 0.00308 | 1.1710 ± 0.2499 | 1.81 ± 0.02 |
-| L | 0.010 | dynamics | 0.3996 ± 0.0074 | 0.5710 ± 0.0076 | 4.2017 ± 0.0549 | 0.02084 ± 0.00071 | 1.5778 ± 0.0279 | 14.35 ± 0.03 |
-| L | 0.010 | projection | 0.5392 ± 0.0487 | 0.6998 ± 0.0405 | 3.3308 ± 0.5992 | 0.03392 ± 0.00361 | 1.4598 ± 0.1869 | 1.83 ± 0.00 |
-| twins | 0.001 | dynamics | 0.3681 ± 0.0030 | 0.5381 ± 0.0032 | 4.9176 ± 0.0416 | 0.01436 ± 0.00000 | 1.4514 ± 0.0001 | 14.28 ± 0.05 |
-| twins | 0.001 | projection | 0.9114 ± 0.0063 | 0.9536 ± 0.0034 | 0.2393 ± 0.0216 | 0.00402 ± 0.00001 | 0.4853 ± 0.0020 | 1.70 ± 0.01 |
-| twins | 0.005 | dynamics | 0.3715 ± 0.0057 | 0.5417 ± 0.0060 | 4.6978 ± 0.1657 | 0.01440 ± 0.00005 | 1.4514 ± 0.0007 | 14.32 ± 0.03 |
-| twins | 0.005 | projection | 0.9082 ± 0.0055 | 0.9519 ± 0.0030 | 0.2582 ± 0.0185 | 0.00431 ± 0.00028 | 0.5011 ± 0.0042 | 1.73 ± 0.01 |
-| twins | 0.010 | dynamics | 0.3739 ± 0.0019 | 0.5443 ± 0.0020 | 4.7622 ± 0.1062 | 0.01440 ± 0.00005 | 1.4530 ± 0.0019 | 14.59 ± 0.02 |
-| twins | 0.010 | projection | 0.9096 ± 0.0152 | 0.9526 ± 0.0084 | 0.2471 ± 0.0535 | 0.00477 ± 0.00047 | 0.4719 ± 0.0073 | 1.71 ± 0.02 |
-
-These are means ± one sample standard deviation across three independent Gaussian draws per shape and σ. The two acquisition modes use matched seeds. The [protocol](benchmarks/inverse_v050.py) uses sharp 256² data, 24 velocity probes, known U = 1 and μ = 0.0013, and 64 updates on a blank 64² logit field. The TV, area and maximum binarity weights are 0.08, 0.007 and 0.14. Projection uses only the weighted t = 0 field against one sharp initial snapshot. Dynamics uses four subsequent snapshots spaced by 0.15/64, four fine steps apart. Each method's wake errors are measured at its own observation times.
-
-The controls use 48 and 192 scalar measurements respectively. Over the entire four-step window, the bulk flow travels just 0.6 coarse cells. Changes in overlap can reflect repeated projection, drag, diffusion and extra observations as well as advection. Three draws describe noise variation on these masks, with no estimate of uncertainty from geometry choice or training seed.
+| 128×64 | 50 | 1 | 323 | 1.00 | 137.99 | 0.229 | 6.00 | 4.50 | 24.9 | 100.0 | 1.404 | 1.111 | 151 | 1.09 |
+| 128×64 | 50 | 3 | 120 | 3.01 | 46.30 | 0.228 | 8.01 | 6.53 | 18.4 | 100.0 | 1.405 | 1.311 | 6 | 0.13 |
+| 128×64 | 50 | 5 | 120 | 5.03 | 28.02 | 0.226 | 9.16 | 8.12 | 11.4 | 100.0 | 1.276 | 1.193 | 2 | 0.07 |
+| 128×64 | 50 | 10 | 120 | 10.01 | 14.68 | 0.216 | 11.96 | 10.28 | 14.0 | 100.0 | 1.190 | 1.134 | 14 | 0.95 |
+| 128×64 | 100 | 1 | 326 | 1.00 | 139.57 | 0.262 | 6.91 | 5.24 | 24.2 | 100.0 | 1.414 | 1.278 | 1 | 0.01 |
+| 128×64 | 100 | 3 | 120 | 3.01 | 46.88 | 0.260 | 9.01 | 8.06 | 10.5 | 100.0 | 1.147 | 1.080 | 12 | 0.26 |
+| 128×64 | 100 | 5 | 120 | 5.01 | 28.48 | 0.257 | 10.90 | 9.69 | 11.1 | 100.0 | 1.175 | 1.105 | 15 | 0.53 |
+| 128×64 | 100 | 10 | 120 | 9.92 | 14.96 | 0.244 | 13.98 | 12.38 | 11.5 | 100.0 | 1.184 | 1.141 | 3 | 0.20 |
+| 128×64 | 150 | 1 | 332 | 1.00 | 141.55 | 0.279 | 7.00 | 5.65 | 19.3 | 100.0 | 1.366 | 1.239 | 58 | 0.41 |
+| 128×64 | 150 | 3 | 120 | 3.01 | 47.62 | 0.276 | 9.88 | 8.79 | 11.0 | 100.0 | 1.254 | 1.187 | 39 | 0.82 |
+| 128×64 | 150 | 5 | 120 | 5.02 | 28.99 | 0.272 | 11.55 | 10.65 | 7.8 | 100.0 | 1.131 | 1.079 | 27 | 0.93 |
+| 128×64 | 150 | 10 | 120 | 9.90 | 15.31 | 0.257 | 15.47 | 14.16 | 8.5 | 100.0 | 1.097 | 1.057 | 1 | 0.07 |
+| 256×128 | 50 | 1 | 614 | 1.00 | 266.84 | 0.235 | 5.00 | 3.73 | 25.4 | 100.0 | 1.504 | 1.348 | 9 | 0.03 |
+| 256×128 | 50 | 3 | 205 | 3.01 | 89.09 | 0.234 | 7.00 | 5.47 | 21.9 | 100.0 | 1.362 | 1.265 | 9 | 0.10 |
+| 256×128 | 50 | 5 | 123 | 5.01 | 53.62 | 0.234 | 8.01 | 6.68 | 16.5 | 100.0 | 1.286 | 1.218 | 13 | 0.24 |
+| 256×128 | 50 | 10 | 120 | 10.03 | 27.13 | 0.231 | 10.02 | 9.04 | 9.7 | 100.0 | 1.162 | 1.114 | 5 | 0.18 |
+| 256×128 | 100 | 1 | 578 | 1.00 | 251.94 | 0.273 | 6.00 | 4.43 | 26.2 | 100.0 | 1.474 | 1.342 | 59 | 0.23 |
+| 256×128 | 100 | 3 | 193 | 3.00 | 84.19 | 0.272 | 8.01 | 6.61 | 17.4 | 100.0 | 1.307 | 1.229 | 9 | 0.11 |
+| 256×128 | 100 | 5 | 120 | 5.00 | 50.77 | 0.271 | 9.01 | 8.16 | 9.4 | 100.0 | 1.181 | 1.129 | 8 | 0.16 |
+| 256×128 | 100 | 10 | 120 | 9.98 | 25.83 | 0.266 | 11.02 | 10.22 | 7.3 | 100.0 | 1.065 | 1.029 | 40 | 1.55 |
+| 256×128 | 150 | 1 | 581 | 1.00 | 253.44 | 0.289 | 6.00 | 4.83 | 19.5 | 100.0 | 1.323 | 1.213 | 83 | 0.33 |
+| 256×128 | 150 | 3 | 194 | 3.01 | 84.78 | 0.288 | 8.25 | 7.11 | 13.8 | 100.0 | 1.195 | 1.131 | 57 | 0.67 |
+| 256×128 | 150 | 5 | 120 | 5.01 | 51.11 | 0.287 | 9.93 | 8.57 | 13.7 | 100.0 | 1.126 | 1.076 | 68 | 1.33 |
+| 256×128 | 150 | 10 | 120 | 9.98 | 26.10 | 0.281 | 12.03 | 11.07 | 8.0 | 100.0 | 1.077 | 1.041 | 5 | 0.19 |
 
 <details>
-<summary>All 36 tomography fits</summary>
+<summary>All five initial guesses, with paired error maxima and wall times</summary>
 
-| Body | σ | Data | Seed | IoU | Dice | Chamfer | Vel. | Curl | Div. | s |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| L | 0.001 | dynamics | 2126 | 0.3944 | 0.5657 | 4.2198 | 0.02049 | 1.5629 | 7.82e-14 | 14.32 |
-| L | 0.001 | dynamics | 2127 | 0.3951 | 0.5664 | 4.1948 | 0.02050 | 1.5637 | 7.46e-14 | 14.32 |
-| L | 0.001 | dynamics | 2128 | 0.3937 | 0.5649 | 4.2567 | 0.02061 | 1.5650 | 7.82e-14 | 14.35 |
-| L | 0.001 | projection | 2126 | 0.5588 | 0.7169 | 2.7523 | 0.02990 | 1.1251 | 4.97e-14 | 1.82 |
-| L | 0.001 | projection | 2127 | 0.5639 | 0.7211 | 2.6661 | 0.03222 | 1.0983 | 3.91e-14 | 1.84 |
-| L | 0.001 | projection | 2128 | 0.5568 | 0.7153 | 2.7867 | 0.03173 | 1.0991 | 4.26e-14 | 1.82 |
-| L | 0.005 | dynamics | 2129 | 0.3977 | 0.5691 | 4.1895 | 0.02074 | 1.5625 | 7.11e-14 | 14.35 |
-| L | 0.005 | dynamics | 2130 | 0.3989 | 0.5703 | 4.1214 | 0.02024 | 1.5629 | 7.11e-14 | 14.33 |
-| L | 0.005 | dynamics | 2131 | 0.3944 | 0.5657 | 4.1969 | 0.02056 | 1.5604 | 5.86e-14 | 14.25 |
-| L | 0.005 | projection | 2129 | 0.5516 | 0.7110 | 2.9226 | 0.03462 | 1.4583 | 3.69e-14 | 1.83 |
-| L | 0.005 | projection | 2130 | 0.5628 | 0.7203 | 2.7544 | 0.02848 | 1.0038 | 4.26e-14 | 1.80 |
-| L | 0.005 | projection | 2131 | 0.5683 | 0.7247 | 2.6675 | 0.03200 | 1.0508 | 3.91e-14 | 1.80 |
-| L | 0.010 | dynamics | 2132 | 0.4023 | 0.5737 | 4.1400 | 0.02051 | 1.5547 | 6.93e-14 | 14.32 |
-| L | 0.010 | dynamics | 2133 | 0.3912 | 0.5624 | 4.2199 | 0.02036 | 1.6088 | 8.53e-14 | 14.37 |
-| L | 0.010 | dynamics | 2134 | 0.4054 | 0.5769 | 4.2451 | 0.02166 | 1.5699 | 7.11e-14 | 14.35 |
-| L | 0.010 | projection | 2132 | 0.5942 | 0.7455 | 2.6894 | 0.03027 | 1.2589 | 3.91e-14 | 1.82 |
-| L | 0.010 | projection | 2133 | 0.5016 | 0.6681 | 3.8763 | 0.03401 | 1.6284 | 3.92e-14 | 1.83 |
-| L | 0.010 | projection | 2134 | 0.5219 | 0.6858 | 3.4265 | 0.03749 | 1.4922 | 4.26e-14 | 1.83 |
-| twins | 0.001 | dynamics | 2226 | 0.3646 | 0.5344 | 4.9656 | 0.01435 | 1.4514 | 3.91e-14 | 14.23 |
-| twins | 0.001 | dynamics | 2227 | 0.3698 | 0.5399 | 4.8935 | 0.01435 | 1.4514 | 4.09e-14 | 14.30 |
-| twins | 0.001 | dynamics | 2228 | 0.3698 | 0.5399 | 4.8935 | 0.01436 | 1.4515 | 4.97e-14 | 14.31 |
-| twins | 0.001 | projection | 2226 | 0.9075 | 0.9515 | 0.2517 | 0.00403 | 0.4875 | 3.46e-14 | 1.70 |
-| twins | 0.001 | projection | 2227 | 0.9186 | 0.9576 | 0.2143 | 0.00402 | 0.4847 | 3.45e-14 | 1.69 |
-| twins | 0.001 | projection | 2228 | 0.9080 | 0.9518 | 0.2517 | 0.00402 | 0.4836 | 3.82e-14 | 1.71 |
-| twins | 0.005 | dynamics | 2229 | 0.3704 | 0.5405 | 4.6965 | 0.01441 | 1.4509 | 4.20e-14 | 14.31 |
-| twins | 0.005 | dynamics | 2230 | 0.3665 | 0.5364 | 4.8642 | 0.01434 | 1.4522 | 4.09e-14 | 14.34 |
-| twins | 0.005 | dynamics | 2231 | 0.3777 | 0.5483 | 4.5327 | 0.01444 | 1.4513 | 4.26e-14 | 14.29 |
-| twins | 0.005 | projection | 2229 | 0.9138 | 0.9550 | 0.2397 | 0.00421 | 0.5035 | 3.86e-14 | 1.74 |
-| twins | 0.005 | projection | 2230 | 0.9080 | 0.9518 | 0.2582 | 0.00409 | 0.5036 | 3.57e-14 | 1.73 |
-| twins | 0.005 | projection | 2231 | 0.9029 | 0.9489 | 0.2768 | 0.00463 | 0.4962 | 3.99e-14 | 1.74 |
-| twins | 0.010 | dynamics | 2232 | 0.3750 | 0.5455 | 4.6401 | 0.01440 | 1.4520 | 4.35e-14 | 14.57 |
-| twins | 0.010 | dynamics | 2233 | 0.3750 | 0.5455 | 4.8130 | 0.01436 | 1.4519 | 4.17e-14 | 14.60 |
-| twins | 0.010 | dynamics | 2234 | 0.3717 | 0.5420 | 4.8333 | 0.01446 | 1.4552 | 3.91e-14 | 14.59 |
-| twins | 0.010 | projection | 2232 | 0.9186 | 0.9576 | 0.2261 | 0.00531 | 0.4766 | 3.55e-14 | 1.73 |
-| twins | 0.010 | projection | 2233 | 0.8920 | 0.9429 | 0.3079 | 0.00442 | 0.4756 | 3.91e-14 | 1.70 |
-| twins | 0.010 | projection | 2234 | 0.9181 | 0.9573 | 0.2073 | 0.00458 | 0.4635 | 4.10e-14 | 1.70 |
+**Prev** uses the previous converged velocity and pressure. **Linear** extrapolates the last two states. **XL** updates a separate `XLSCFState` for each MAC component and pressure with ω² = 1.6. **Online** uses the guarded neural estimate. **Oracle** receives the already converged current solution, so it pays only for the initial check. Its apparent speedup is a diagnostic ceiling. No deployable predictor has this information.
+
+| Grid | Re | CFL | Start | Outer/step | Fewer (%) | Accept (%) | Max Δu | Max Δp | Solve (s) | Wall (s) | Classical | Effective | Step | Cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128×64 | 50 | 1 | Prev | 6.00 | 0.0 | – | 0 | 0 | 25.563 | 25.569 | 1.000 | 1.000 | – | – |
+| 128×64 | 50 | 1 | Linear | 5.00 | 16.6 | – | 7.71e-12 | 2.77e-11 | 22.257 | 22.298 | 1.149 | 1.147 | 2 | 0.01 |
+| 128×64 | 50 | 1 | XL | 5.89 | 1.8 | – | 1.63e-11 | 5.89e-11 | 26.113 | 26.163 | 0.979 | 0.977 | – | – |
+| 128×64 | 50 | 1 | Online | 4.50 | 24.9 | 100.0 | 9.67e-12 | 6.34e-11 | 18.201 | 23.005 | 1.404 | 1.111 | 151 | 1.09 |
+| 128×64 | 50 | 1 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.320 | 0.326 | 79.899 | 78.404 | 1 | 0.01 |
+| 128×64 | 50 | 3 | Prev | 8.01 | 0.0 | – | 0 | 0 | 13.967 | 13.969 | 1.000 | 1.000 | – | – |
+| 128×64 | 50 | 3 | Linear | 7.02 | 12.4 | – | 2.05e-11 | 7.74e-11 | 12.292 | 12.303 | 1.136 | 1.135 | 1 | 0.02 |
+| 128×64 | 50 | 3 | XL | 7.83 | 2.3 | – | 2.68e-11 | 1.03e-10 | 13.601 | 13.636 | 1.027 | 1.024 | 36 | 0.78 |
+| 128×64 | 50 | 3 | Online | 6.53 | 18.4 | 100.0 | 3.81e-11 | 9.41e-11 | 9.943 | 10.658 | 1.405 | 1.311 | 6 | 0.13 |
+| 128×64 | 50 | 3 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.069 | 0.071 | 201.680 | 195.842 | 1 | 0.02 |
+| 128×64 | 50 | 5 | Prev | 9.16 | 0.0 | – | 0 | 0 | 16.490 | 16.493 | 1.000 | 1.000 | – | – |
+| 128×64 | 50 | 5 | Linear | 9.01 | 1.6 | – | 2.60e-11 | 1.02e-10 | 15.809 | 15.825 | 1.043 | 1.042 | 3 | 0.11 |
+| 128×64 | 50 | 5 | XL | 9.00 | 1.7 | – | 4.37e-11 | 1.62e-10 | 15.727 | 15.746 | 1.048 | 1.047 | 2 | 0.07 |
+| 128×64 | 50 | 5 | Online | 8.12 | 11.4 | 100.0 | 4.40e-11 | 1.16e-10 | 12.925 | 13.822 | 1.276 | 1.193 | 2 | 0.07 |
+| 128×64 | 50 | 5 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.109 | 0.111 | 151.861 | 148.591 | 1 | 0.04 |
+| 128×64 | 50 | 10 | Prev | 11.96 | 0.0 | – | 0 | 0 | 22.000 | 22.002 | 1.000 | 1.000 | – | – |
+| 128×64 | 50 | 10 | Linear | 11.02 | 7.9 | – | 6.21e-11 | 5.96e-11 | 20.546 | 20.556 | 1.071 | 1.070 | 12 | 0.82 |
+| 128×64 | 50 | 10 | XL | 11.68 | 2.4 | – | 7.35e-11 | 1.35e-10 | 21.754 | 21.771 | 1.011 | 1.011 | 1 | 0.07 |
+| 128×64 | 50 | 10 | Online | 10.28 | 14.0 | 100.0 | 8.35e-11 | 9.31e-11 | 18.492 | 19.407 | 1.190 | 1.134 | 14 | 0.95 |
+| 128×64 | 50 | 10 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.085 | 0.087 | 259.519 | 252.987 | 1 | 0.07 |
+| 128×64 | 100 | 1 | Prev | 6.91 | 0.0 | – | 0 | 0 | 31.581 | 31.588 | 1.000 | 1.000 | – | – |
+| 128×64 | 100 | 1 | Linear | 6.00 | 13.2 | – | 1.40e-11 | 6.73e-11 | 25.880 | 25.941 | 1.220 | 1.218 | 1 | 0.01 |
+| 128×64 | 100 | 1 | XL | 6.52 | 5.7 | – | 1.79e-11 | 1.36e-10 | 30.088 | 30.164 | 1.050 | 1.047 | 1 | 0.01 |
+| 128×64 | 100 | 1 | Online | 5.24 | 24.2 | 100.0 | 1.65e-11 | 9.89e-11 | 22.338 | 24.723 | 1.414 | 1.278 | 1 | 0.01 |
+| 128×64 | 100 | 1 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.301 | 0.307 | 104.979 | 102.945 | 1 | 0.01 |
+| 128×64 | 100 | 3 | Prev | 9.01 | 0.0 | – | 0 | 0 | 15.904 | 15.907 | 1.000 | 1.000 | – | – |
+| 128×64 | 100 | 3 | Linear | 8.50 | 5.6 | – | 2.73e-11 | 1.00e-10 | 14.816 | 14.835 | 1.073 | 1.072 | 13 | 0.28 |
+| 128×64 | 100 | 3 | XL | 8.94 | 0.7 | – | 3.74e-11 | 1.50e-10 | 14.427 | 14.458 | 1.102 | 1.100 | 48 | 1.02 |
+| 128×64 | 100 | 3 | Online | 8.06 | 10.5 | 100.0 | 3.16e-11 | 9.93e-11 | 13.866 | 14.727 | 1.147 | 1.080 | 12 | 0.26 |
+| 128×64 | 100 | 3 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.104 | 0.107 | 152.410 | 149.181 | 1 | 0.02 |
+| 128×64 | 100 | 5 | Prev | 10.90 | 0.0 | – | 0 | 0 | 19.814 | 19.817 | 1.000 | 1.000 | – | – |
+| 128×64 | 100 | 5 | Linear | 10.01 | 8.2 | – | 4.96e-11 | 1.11e-10 | 18.094 | 18.110 | 1.095 | 1.094 | 8 | 0.28 |
+| 128×64 | 100 | 5 | XL | 10.72 | 1.7 | – | 6.40e-11 | 1.15e-10 | 18.085 | 18.116 | 1.096 | 1.094 | 18 | 0.63 |
+| 128×64 | 100 | 5 | Online | 9.69 | 11.1 | 100.0 | 7.78e-11 | 1.32e-10 | 16.866 | 17.933 | 1.175 | 1.105 | 15 | 0.53 |
+| 128×64 | 100 | 5 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.077 | 0.079 | 257.717 | 250.109 | 1 | 0.04 |
+| 128×64 | 100 | 10 | Prev | 13.98 | 0.0 | – | 0 | 0 | 25.734 | 25.736 | 1.000 | 1.000 | – | – |
+| 128×64 | 100 | 10 | Linear | 13.43 | 3.9 | – | 7.01e-11 | 1.19e-10 | 24.762 | 24.786 | 1.039 | 1.038 | 1 | 0.07 |
+| 128×64 | 100 | 10 | XL | 13.71 | 2.0 | – | 1.56e-10 | 2.11e-10 | 26.308 | 26.340 | 0.978 | 0.977 | – | – |
+| 128×64 | 100 | 10 | Online | 12.38 | 11.5 | 100.0 | 1.13e-10 | 1.75e-10 | 21.727 | 22.561 | 1.184 | 1.141 | 3 | 0.20 |
+| 128×64 | 100 | 10 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.118 | 0.120 | 218.517 | 213.588 | 1 | 0.07 |
+| 128×64 | 150 | 1 | Prev | 7.00 | 0.0 | – | 0 | 0 | 33.606 | 33.614 | 1.000 | 1.000 | – | – |
+| 128×64 | 150 | 1 | Linear | 6.01 | 14.2 | – | 5.52e-12 | 3.85e-11 | 26.444 | 26.503 | 1.271 | 1.268 | 17 | 0.12 |
+| 128×64 | 150 | 1 | XL | 6.87 | 1.9 | – | 1.38e-11 | 9.87e-11 | 32.890 | 32.973 | 1.022 | 1.019 | 158 | 1.12 |
+| 128×64 | 150 | 1 | Online | 5.65 | 19.3 | 100.0 | 1.13e-11 | 1.03e-10 | 24.604 | 27.136 | 1.366 | 1.239 | 58 | 0.41 |
+| 128×64 | 150 | 1 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.190 | 0.195 | 176.893 | 172.091 | 1 | 0.01 |
+| 128×64 | 150 | 3 | Prev | 9.88 | 0.0 | – | 0 | 0 | 17.239 | 17.241 | 1.000 | 1.000 | – | – |
+| 128×64 | 150 | 3 | Linear | 9.02 | 8.7 | – | 2.48e-11 | 1.11e-10 | 15.904 | 15.916 | 1.084 | 1.083 | 27 | 0.57 |
+| 128×64 | 150 | 3 | XL | 9.53 | 3.5 | – | 5.28e-11 | 2.43e-10 | 16.991 | 17.037 | 1.015 | 1.012 | 93 | 1.95 |
+| 128×64 | 150 | 3 | Online | 8.79 | 11.0 | 100.0 | 3.12e-11 | 1.17e-10 | 13.747 | 14.524 | 1.254 | 1.187 | 39 | 0.82 |
+| 128×64 | 150 | 3 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.113 | 0.115 | 152.351 | 149.440 | 1 | 0.02 |
+| 128×64 | 150 | 5 | Prev | 11.55 | 0.0 | – | 0 | 0 | 21.067 | 21.070 | 1.000 | 1.000 | – | – |
+| 128×64 | 150 | 5 | Linear | 11.02 | 4.6 | – | 6.28e-11 | 1.46e-10 | 19.934 | 19.954 | 1.057 | 1.056 | 16 | 0.55 |
+| 128×64 | 150 | 5 | XL | 11.40 | 1.3 | – | 7.70e-11 | 1.82e-10 | 19.668 | 19.685 | 1.071 | 1.070 | 41 | 1.41 |
+| 128×64 | 150 | 5 | Online | 10.65 | 7.8 | 100.0 | 5.29e-11 | 1.35e-10 | 18.620 | 19.521 | 1.131 | 1.079 | 27 | 0.93 |
+| 128×64 | 150 | 5 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.145 | 0.148 | 145.181 | 142.782 | 1 | 0.03 |
+| 128×64 | 150 | 10 | Prev | 15.47 | 0.0 | – | 0 | 0 | 28.587 | 28.589 | 1.000 | 1.000 | – | – |
+| 128×64 | 150 | 10 | Linear | 15.03 | 2.9 | – | 5.87e-11 | 1.19e-10 | 28.554 | 28.573 | 1.001 | 1.001 | 88 | 5.75 |
+| 128×64 | 150 | 10 | XL | 15.38 | 0.6 | – | 1.17e-10 | 2.79e-10 | 27.694 | 27.738 | 1.032 | 1.031 | 109 | 7.12 |
+| 128×64 | 150 | 10 | Online | 14.16 | 8.5 | 100.0 | 1.14e-10 | 1.52e-10 | 26.056 | 27.036 | 1.097 | 1.057 | 1 | 0.07 |
+| 128×64 | 150 | 10 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.125 | 0.128 | 228.755 | 224.132 | 1 | 0.07 |
+| 256×128 | 50 | 1 | Prev | 5.00 | 0.0 | – | 0 | 0 | 59.801 | 59.813 | 1.000 | 1.000 | – | – |
+| 256×128 | 50 | 1 | Linear | 4.00 | 20.0 | – | 8.42e-12 | 5.83e-11 | 46.268 | 46.360 | 1.292 | 1.290 | 8 | 0.03 |
+| 256×128 | 50 | 1 | XL | 4.97 | 0.6 | – | 1.21e-11 | 1.22e-10 | 58.787 | 58.967 | 1.017 | 1.014 | 384 | 1.44 |
+| 256×128 | 50 | 1 | Online | 3.73 | 25.4 | 100.0 | 1.18e-11 | 1.60e-10 | 39.765 | 44.386 | 1.504 | 1.348 | 9 | 0.03 |
+| 256×128 | 50 | 1 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.566 | 0.576 | 105.700 | 103.815 | 1 | 0.00 |
+| 256×128 | 50 | 3 | Prev | 7.00 | 0.0 | – | 0 | 0 | 29.630 | 29.634 | 1.000 | 1.000 | – | – |
+| 256×128 | 50 | 3 | Linear | 6.01 | 14.2 | – | 5.37e-12 | 3.43e-11 | 24.476 | 24.494 | 1.211 | 1.210 | 1 | 0.01 |
+| 256×128 | 50 | 3 | XL | 6.76 | 3.6 | – | 2.13e-11 | 1.55e-10 | 27.190 | 27.230 | 1.090 | 1.088 | 1 | 0.01 |
+| 256×128 | 50 | 3 | Online | 5.47 | 21.9 | 100.0 | 1.55e-11 | 8.35e-11 | 21.753 | 23.435 | 1.362 | 1.265 | 9 | 0.10 |
+| 256×128 | 50 | 3 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.245 | 0.248 | 121.045 | 119.266 | 1 | 0.01 |
+| 256×128 | 50 | 5 | Prev | 8.01 | 0.0 | – | 0 | 0 | 19.872 | 19.874 | 1.000 | 1.000 | – | – |
+| 256×128 | 50 | 5 | Linear | 7.02 | 12.4 | – | 9.97e-12 | 6.15e-11 | 17.911 | 17.922 | 1.109 | 1.109 | 4 | 0.07 |
+| 256×128 | 50 | 5 | XL | 7.91 | 1.2 | – | 1.75e-11 | 5.94e-11 | 20.420 | 20.439 | 0.973 | 0.972 | – | – |
+| 256×128 | 50 | 5 | Online | 6.68 | 16.5 | 100.0 | 2.10e-11 | 1.08e-10 | 15.450 | 16.316 | 1.286 | 1.218 | 13 | 0.24 |
+| 256×128 | 50 | 5 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.123 | 0.125 | 161.527 | 158.713 | 1 | 0.02 |
+| 256×128 | 50 | 10 | Prev | 10.02 | 0.0 | – | 0 | 0 | 26.880 | 26.882 | 1.000 | 1.000 | – | – |
+| 256×128 | 50 | 10 | Linear | 9.85 | 1.7 | – | 2.74e-11 | 7.46e-11 | 25.356 | 25.366 | 1.060 | 1.060 | 1 | 0.04 |
+| 256×128 | 50 | 10 | XL | 9.96 | 0.6 | – | 4.61e-11 | 1.22e-10 | 25.055 | 25.073 | 1.073 | 1.072 | 1 | 0.04 |
+| 256×128 | 50 | 10 | Online | 9.04 | 9.7 | 100.0 | 4.48e-11 | 1.40e-10 | 23.129 | 24.125 | 1.162 | 1.114 | 5 | 0.18 |
+| 256×128 | 50 | 10 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.142 | 0.144 | 189.282 | 186.229 | 1 | 0.04 |
+| 256×128 | 100 | 1 | Prev | 6.00 | 0.0 | – | 0 | 0 | 67.729 | 67.741 | 1.000 | 1.000 | – | – |
+| 256×128 | 100 | 1 | Linear | 5.00 | 16.6 | – | 4.96e-12 | 2.28e-11 | 54.504 | 54.557 | 1.243 | 1.242 | 24 | 0.10 |
+| 256×128 | 100 | 1 | XL | 5.93 | 1.2 | – | 1.35e-11 | 6.29e-11 | 66.586 | 66.716 | 1.017 | 1.015 | 415 | 1.65 |
+| 256×128 | 100 | 1 | Online | 4.43 | 26.2 | 100.0 | 1.15e-11 | 9.98e-11 | 45.960 | 50.495 | 1.474 | 1.342 | 59 | 0.23 |
+| 256×128 | 100 | 1 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.579 | 0.589 | 117.010 | 115.066 | 1 | 0.00 |
+| 256×128 | 100 | 3 | Prev | 8.01 | 0.0 | – | 0 | 0 | 32.846 | 32.850 | 1.000 | 1.000 | – | – |
+| 256×128 | 100 | 3 | Linear | 7.01 | 12.4 | – | 9.62e-12 | 4.00e-11 | 25.889 | 25.915 | 1.269 | 1.268 | 4 | 0.05 |
+| 256×128 | 100 | 3 | XL | 7.91 | 1.2 | – | 1.97e-11 | 8.41e-11 | 32.302 | 32.341 | 1.017 | 1.016 | 26 | 0.31 |
+| 256×128 | 100 | 3 | Online | 6.61 | 17.4 | 100.0 | 3.10e-11 | 1.31e-10 | 25.132 | 26.727 | 1.307 | 1.229 | 9 | 0.11 |
+| 256×128 | 100 | 3 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.184 | 0.187 | 178.931 | 175.651 | 1 | 0.01 |
+| 256×128 | 100 | 5 | Prev | 9.01 | 0.0 | – | 0 | 0 | 23.387 | 23.390 | 1.000 | 1.000 | – | – |
+| 256×128 | 100 | 5 | Linear | 8.72 | 3.1 | – | 2.49e-11 | 9.68e-11 | 21.766 | 21.796 | 1.074 | 1.073 | 4 | 0.08 |
+| 256×128 | 100 | 5 | XL | 8.98 | 0.3 | – | 2.44e-11 | 7.35e-11 | 21.641 | 21.671 | 1.081 | 1.079 | 22 | 0.43 |
+| 256×128 | 100 | 5 | Online | 8.16 | 9.4 | 100.0 | 2.48e-11 | 9.91e-11 | 19.810 | 20.724 | 1.181 | 1.129 | 8 | 0.16 |
+| 256×128 | 100 | 5 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.108 | 0.111 | 216.484 | 211.608 | 1 | 0.02 |
+| 256×128 | 100 | 10 | Prev | 11.02 | 0.0 | – | 0 | 0 | 28.304 | 28.307 | 1.000 | 1.000 | – | – |
+| 256×128 | 100 | 10 | Linear | 11.02 | 0.0 | – | 2.24e-11 | 5.60e-11 | 28.455 | 28.466 | 0.995 | 0.994 | – | – |
+| 256×128 | 100 | 10 | XL | 11.01 | 0.1 | – | 5.11e-11 | 1.11e-10 | 29.130 | 29.150 | 0.972 | 0.971 | – | – |
+| 256×128 | 100 | 10 | Online | 10.22 | 7.3 | 100.0 | 4.16e-11 | 7.64e-11 | 26.568 | 27.502 | 1.065 | 1.029 | 40 | 1.55 |
+| 256×128 | 100 | 10 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.127 | 0.130 | 222.046 | 217.633 | 1 | 0.04 |
+| 256×128 | 150 | 1 | Prev | 6.00 | 0.0 | – | 0 | 0 | 68.130 | 68.146 | 1.000 | 1.000 | – | – |
+| 256×128 | 150 | 1 | Linear | 5.24 | 12.7 | – | 1.41e-11 | 8.19e-11 | 57.862 | 57.946 | 1.177 | 1.176 | 52 | 0.21 |
+| 256×128 | 150 | 1 | XL | 5.98 | 0.4 | – | 1.40e-11 | 8.65e-11 | 67.006 | 67.111 | 1.017 | 1.015 | 544 | 2.15 |
+| 256×128 | 150 | 1 | Online | 4.83 | 19.5 | 100.0 | 1.59e-11 | 2.19e-10 | 51.486 | 56.184 | 1.323 | 1.213 | 83 | 0.33 |
+| 256×128 | 150 | 1 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.582 | 0.605 | 117.135 | 112.701 | 1 | 0.00 |
+| 256×128 | 150 | 3 | Prev | 8.25 | 0.0 | – | 0 | 0 | 32.772 | 32.775 | 1.000 | 1.000 | – | – |
+| 256×128 | 150 | 3 | Linear | 7.93 | 3.8 | – | 2.67e-11 | 9.49e-11 | 30.781 | 30.812 | 1.065 | 1.064 | 71 | 0.84 |
+| 256×128 | 150 | 3 | XL | 7.97 | 3.3 | – | 5.15e-11 | 1.76e-10 | 31.717 | 31.762 | 1.033 | 1.032 | 39 | 0.46 |
+| 256×128 | 150 | 3 | Online | 7.11 | 13.8 | 100.0 | 2.66e-11 | 1.30e-10 | 27.414 | 28.986 | 1.195 | 1.131 | 57 | 0.67 |
+| 256×128 | 150 | 3 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.267 | 0.279 | 122.591 | 117.608 | 1 | 0.01 |
+| 256×128 | 150 | 5 | Prev | 9.93 | 0.0 | – | 0 | 0 | 24.465 | 24.467 | 1.000 | 1.000 | – | – |
+| 256×128 | 150 | 5 | Linear | 9.02 | 9.2 | – | 3.59e-11 | 1.05e-10 | 22.851 | 22.862 | 1.071 | 1.070 | 59 | 1.15 |
+| 256×128 | 150 | 5 | XL | 9.48 | 4.5 | – | 6.04e-11 | 1.50e-10 | 23.433 | 23.452 | 1.044 | 1.043 | 75 | 1.47 |
+| 256×128 | 150 | 5 | Online | 8.57 | 13.7 | 100.0 | 4.39e-11 | 1.54e-10 | 21.736 | 22.748 | 1.126 | 1.076 | 68 | 1.33 |
+| 256×128 | 150 | 5 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.076 | 0.078 | 321.328 | 312.726 | 1 | 0.02 |
+| 256×128 | 150 | 10 | Prev | 12.03 | 0.0 | – | 0 | 0 | 30.500 | 30.502 | 1.000 | 1.000 | – | – |
+| 256×128 | 150 | 10 | Linear | 11.75 | 2.3 | – | 6.28e-11 | 1.28e-10 | 31.266 | 31.277 | 0.975 | 0.975 | – | – |
+| 256×128 | 150 | 10 | XL | 11.98 | 0.3 | – | 7.05e-11 | 1.38e-10 | 30.824 | 30.856 | 0.989 | 0.989 | – | – |
+| 256×128 | 150 | 10 | Online | 11.07 | 8.0 | 100.0 | 9.65e-11 | 1.38e-10 | 28.310 | 29.299 | 1.077 | 1.041 | 5 | 0.19 |
+| 256×128 | 150 | 10 | Oracle | 0.00 | 100.0 | – | 0 | 0 | 0.121 | 0.124 | 253.110 | 246.808 | 1 | 0.04 |
 
 </details>
 
-![Far-wake vorticity, fitted disk and noise-dependent geometry scores](outputs/v050_muscl_long_horizon_and_noise.png)
+### What the solver checks
 
-**Figure 3.** (a) The 10th, 25th and 50th frames show truth and both fitted wakes. Gold dots mark the far probes. (b) Final disk fits, operating conditions, overlap, strict wake errors and synchronized time. (c) Purple dashed squares show projection only and teal circles show four steps. Error bars span ±1 sample SD. In Figures 2 and 3, x increases to the right and y upward. Navy indicates solid and gold outlines the true body. Blue and red denote negative and positive vorticity. Each figure uses a symmetric limit rounded up from its own 98th percentile of absolute reference vorticity.
+[The implicit MAC solver](src/pxd_fluid_world/implicit_pimple.py) evolves double-precision staggered velocities and kinematic pressure. One backward Euler step starts each trajectory, followed by BDF2. The face stencil uses centered advection with 1% donor-cell blending, central diffusion, no-slip reflection at walls, a prescribed inlet and a zero-pressure outlet. A pressure predictor uses separable rectangular modes with a low-rank correction for missing cylinder faces. Each Picard iteration applies 24 Chebyshev momentum iterations, projects the provisional flux with a cached [multigrid SCF](src/pxd_fluid_world/elliptic_scf.py), then combines up to 12 recent corrections by residual minimization. The V-cycle uses two smoothing sweeps on each side and checks PCG convergence every four iterations.
 
-## Numerical method and API
+Every method must reach momentum and continuity infinity norms at or below 10⁻¹⁰ and 5 × 10⁻¹² within 100 outer corrections. The benchmark takes both BDF history fields from the reference trajectory so each strategy solves the same nonlinear system. Each uses its own converged states for prediction and learning. The maximum errors compare these paired solves. [Separate CPU tests](tests/test_v060_insitu.py) also advance independent histories at CFL 5 and 10. The checks establish numerical agreement on these problems. They do not prove uniqueness for arbitrary initial conditions.
 
-The [V5 dynamics](src/pxd_fluid_world/oracle_ns2d.py) separate three quantities. Geometry logits θ define occupancy χ = sigmoid(−θ) and α = 1 − 0.99χ. Physical drag κ = 10⁵χ³ is independent of time step. At each implicit stage the velocity response is 1/(1 + γ Δt κ), with γ = 1 − 1/√2 and Δt the actual substep. Harmonic averaging of stage α gives the response to arithmetic face drag. Initialization projects zero interior velocity with prescribed inflow using the geometry α. The threshold is χ ≥ 0.5 throughout V5.
+The channel has square cells of side one, cylinder center (L/4, H/2), D = 12 or 24 cells, and a parabolic inlet normalized to unit mean. Viscosity is D/Re. A single transverse pulse seeds the wake. Unforced development lasts 40 D/U with the inlet maintained. The measured run starts from this developed field with a fresh predictor. Target CFL fixes Δt using the peak cell-centered |u| + |v| over the latter half of spin-up. The flow then evolves freely, so peak CFL can differ from the target. The run lasts at least 120 steps and covers at least 2.25 **spin-up** periods by design. For targets 1, 3, 5 and 10 the measured peaks spanned 1.001–1.005, 3.004–3.013, 5.004–5.025 and 9.900–10.030, respectively. These are measurements on confined, stair-stepped cylinders. The probe shows repeated oscillations. Its amplitude still grows in some low-Re records. Periods and break-even times are empirical estimates for the sampled windows.
 
-The globally stiffly accurate ARS(2,2,2) update treats drag and pressure implicitly and viscosity, conservative MUSCL fluxes with smooth van Albada reconstruction, and the optional neural correction explicitly. Its implicit drag stability function tends to zero for infinite stiffness. The caller still needs a stable explicit step. The [manufactured tests](tests/test_v050_upgrades.py) measured interior Taylor–Green spatial order 1.815 for MUSCL versus 0.963 for upwind on 64² and 128² grids. Fixed-drag temporal self-convergence gave order 2.154 on a smooth 8² problem. These are smooth-field checks. Rasterized solid walls and inferred boundaries can converge differently.
+### Learning and overhead
 
-Given a lifted provisional velocity f, face weights a, divergence D and gradient G, the projection solves (−DaG)p = −Df and returns f − aGp. The Sternheimer backward solves one adjoint pressure system and propagates both the coefficient and velocity derivatives. A trial builds one geometry plan for initialization and one stage plan for all substeps and checkpoint replays. Rebuild plans for each new α, even for a line search. [Solver tests](tests/test_v050_solver.py) compare cached and uncached solves, block checks and central differences. [V5 model tests](tests/test_v050_models.py) cover parameter matching, the tangent loss and input gradients. [Inversion tests](tests/test_v050_inverse.py) compare checkpointed and direct gradients.
+[The predictor](src/pxd_fluid_world/insitu_predictor.py) has 1,524 float32 parameters. A 3×3 convolution with 16 channels, SiLU and a 1×1 head learn two coefficients for each of velocity and pressure. Inputs contain the latest velocity, two increments each of velocity and pressure, the fluid mask and the inlet change. Pressure coefficients are local. Averaging the velocity coefficients before combining double-precision MAC increments preserves the discrete divergence of the history for a fixed inlet. An inlet change adds a proportional lift before enforcing the new boundary fluxes.
 
-### Local example
+The network starts from a temporal extrapolation. From step six onward, one Adam update per converged step uses the newest target and a rotating prior sample from a 32-entry ring, with learning rate 0.008 and seed 606. A finite proposal passes only if its momentum residual is at most 98% of Prev’s and its continuity residual is at most max(Prev continuity, 10⁻¹¹). A rejection uses Prev. Both residuals are evaluated on the current coupled equations.
 
-Install Python 3.10+ and run `python -m pip install -e ".[dev,figures]"`. The example differentiates a four-step rollout through both the initialization and the dynamics.
+Synchronized times in milliseconds include host work. The first two inference columns cover attempted proposals, including capture. Per-step means include the warm-up. Full wall time also includes predictor construction and other work outside the three timers.
+
+| Grid | Proposals | Median infer | Mean infer | Infer/step | Guard/step | Train/step |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128×64 | 1989 | 0.217 | 0.301 | 0.299 | 1.224 | 6.843 |
+| 256×128 | 3016 | 0.250 | 0.296 | 0.296 | 1.346 | 6.077 |
+
+Both medians were below the 0.3 ms inference target. The coarse-grid proposal mean was 0.301 ms including capture, and the 95th percentiles were 0.429 and 0.474 ms. The target was not met on every call. Training accounted for 32.87 s of the 42.08 s difference between online solver and wall times, followed by safeguards at 6.68 s and inference at 1.53 s.
+
+## 2 · Changing the inlet
+
+The 128×64 case starts at Re 80. The mean inlet speed is 1 through step 50. It ramps over five steps toward a level of 1.60 with a sinusoidal variation of amplitude 0.12 and period 24 steps. The fixed timestep uses target CFL 5 at the peak commanded speed. Frozen stops training after step 50 while still updating its input history and running the same safeguard. Online continues training.
+
+With Δt = 1.0011 the measured peak CFL was 5.16 and peak Re was 137.6. The safeguard rejected 8 of 16 Online proposals and 7 of 16 Frozen proposals during the transition. Both recovered to 100% acceptance. Online needed 10.09 corrections per step after the shift versus 10.30 for Frozen. Its full-run advantage over Frozen was just 0.10 s, or about 0.6%. A single run does not establish a reliable benefit from continued training.
+
+Triples give the values **before / during / after** the shift, for steps 1–50, 51–66 and 67–120. Error maxima and the last four columns cover all 120 steps.
+
+| Start | Outer/step | Accept (%) | Effective by phase | Max Δu | Max Δp | Solve (s) | Wall (s) | Classical | Effective |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prev | 8.90 / 11.19 / 11.33 | – / – / – | 1.000 / 1.000 / 1.000 | 0 | 0 | 18.244 | 18.247 | 1.000 | 1.000 |
+| XL | 8.66 / 11.31 / 11.41 | – / – / – | 1.040 / 0.989 / 1.112 | 5.29e-11 | 1.51e-10 | 17.093 | 17.124 | 1.067 | 1.066 |
+| Frozen | 7.90 / 10.69 / 10.30 | 100.0 / 56.2 / 100.0 | 1.081 / 1.035 / 1.074 | 3.70e-11 | 1.28e-10 | 16.498 | 17.049 | 1.106 | 1.070 |
+| Online | 7.90 / 10.69 / 10.09 | 100.0 / 50.0 / 100.0 | 1.085 / 1.037 / 1.083 | 4.24e-11 | 1.47e-10 | 16.047 | 16.949 | 1.137 | 1.077 |
+
+![Inlet speed, outer corrections, trailing acceptance and paired wake vorticity](outputs/v060_nonstationary_adaptation.png)
+
+Shading marks the transition window. Acceptance uses the last five proposals. Both final vorticity maps use the same color limits and show the solid in dark blue. The JSON stores the maps to seven decimal places and computes the error maxima from the original double-precision fields.
+
+## 3 · Dual forward and Sternheimer adjoint acceleration
+
+**Prev-Trial beat Dual ML on both grids.** Prev-Trial was fastest at 64² (8.761 s) and XL was fastest at 128² (13.674 s). Dual ML reduced adjoint PCG counts by 12.5% and 14.1%, respectively. Prediction, training and checks added 24.63 and 23.34 ms per trial. A lower iteration count can still consume the same number of four-iteration PCG blocks. The Cold objective fell from 291.75 to 2.74 at 64² and from 207.86 to 1.36 at 128².
+
+Each row totals 40 Adam trials. The reference is Cold. Prev reuses the last trial’s converged impulses. XL extrapolates the same per-stage histories with ω² = 1. Forward counts include flux refinement. Both acceptance percentages use attempted proposals. The error is the largest relative gradient discrepancy ‖g − g_cold‖₂ / ‖g_cold‖₂ over all trials.
+
+| Grid | Start | Fwd | Fewer (%) | Accept (%) | Adj | Fewer (%) | Accept (%) | Max rel. error | Wall (s) | Classical | Effective |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64² | Cold | 5361 | 0.0 | – | 5047 | 0.0 | – | 0 | 10.272 | 1.000 | 1.000 |
+| 64² | Prev | 5001 | 6.7 | – | 4867 | 3.6 | – | 4.78e-15 | 8.761 | 1.176 | 1.172 |
+| 64² | XL | 5113 | 4.6 | – | 4917 | 2.6 | – | 3.89e-15 | 10.428 | 0.968 | 0.985 |
+| 64² | Dual ML | 4809 | 10.3 | 95.1 | 4414 | 12.5 | 100.0 | 3.82e-15 | 10.216 | 1.112 | 1.006 |
+| 128² | Cold | 6231 | 0.0 | – | 5660 | 0.0 | – | 0 | 15.329 | 1.000 | 1.000 |
+| 128² | Prev | 5840 | 6.3 | – | 5383 | 4.9 | – | 4.08e-15 | 14.830 | 1.036 | 1.034 |
+| 128² | XL | 5992 | 3.8 | – | 5402 | 4.6 | – | 3.74e-15 | 13.674 | 1.119 | 1.121 |
+| 128² | Dual ML | 5728 | 8.1 | 97.4 | 4862 | 14.1 | 100.0 | 3.95e-15 | 15.720 | 1.044 | 0.975 |
+
+![Paired forward and adjoint PCG counts, gradient discrepancies and timing components at both resolutions](outputs/v060_dual_adjoint_4dvar_speedup.png)
+
+The dotted line marks 10⁻⁸. Exact zeros are omitted on the logarithmic axis. Mean milliseconds per trial follow. Classical speedup counts forward PCG, refinement, adjoint PCG and multigrid setup. The effective ratio includes the whole optimizer step, including all predictor work. The difference between the component sum and total includes the rest of the PDE, loss, backpropagation and optimizer update.
+
+| Grid | Start | Forward | Adjoint | Setup | Predict/history | Train | Guard | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64² | Cold | 107.72 | 76.88 | 5.46 | 0.00 | 0.00 | 0.00 | 256.80 |
+| 64² | Prev | 88.69 | 67.39 | 5.52 | 0.86 | 0.00 | 0.00 | 219.02 |
+| 64² | XL | 108.73 | 81.93 | 5.60 | 2.41 | 0.00 | 0.00 | 260.70 |
+| 64² | Dual ML | 99.38 | 66.22 | 5.25 | 7.34 | 11.25 | 6.04 | 255.40 |
+| 128² | Cold | 185.91 | 125.06 | 6.01 | 0.00 | 0.00 | 0.00 | 383.24 |
+| 128² | Prev | 177.71 | 122.24 | 5.95 | 0.88 | 0.00 | 0.00 | 370.75 |
+| 128² | XL | 161.18 | 116.08 | 6.03 | 2.25 | 0.00 | 0.00 | 341.85 |
+| 128² | Dual ML | 168.57 | 129.00 | 6.10 | 6.61 | 9.08 | 7.65 | 393.00 |
+
+[The inverse experiment](benchmarks/v060_dual.py) fits a smooth cylinder’s center, radius, inlet speed and viscosity from both velocity components at 16 probes. It uses matched synthetic observations, three Brinkman IMEX-RK2 steps per trial, upwind transport, harmonic face weights, Δt = 0.16/n and Adam with learning rate 0.08. The loss divides mean squared velocity error by 0.01². The GPU JSON records the exact probe coordinates, parameter scales, initial and target parameter vectors and all evaluated gradients. Each trial has seven projections and seven associated backward solves. All four strategies run an optimizer update at each point on the **same Cold parameter path**. This isolates gradient fidelity and per-trial cost. It does not measure differences in the number of optimization trials to convergence.
+
+[The dual predictor](src/pxd_fluid_world/_insitu_dual.py) keeps an independent online radial basis network for each stage and direction. It fits up to six pairs of normalized residuals and pressure corrections with ridge 10⁻⁴. The first two trials populate history. A later proposal must be finite and have no larger elliptic residual than the previous trial’s impulse. The backward pass differentiates the converged projection with a Sternheimer solve. Warm starts stay outside the derivative graph.
+
+## Run a guarded timestep
+
+Install with `python -m pip install -e ".[dev,figures]"`. The example uses a small CPU grid and prepares one multigrid hierarchy. The predictor only receives the converged solution after each solve.
 
 ```python
 import torch
 import pxd_fluid_world as fw
 
-torch.set_num_threads(1)
-grid = fw.make_tube_domain(16, 16, lx=1)
-speed = torch.tensor(1.0, dtype=torch.float64, requires_grad=True)
-cond = fw.condition_vector(speed, 1.0, 0.0013, grid)
-theta = torch.full((16, 16), 4.0, dtype=torch.float64, requires_grad=True)
-alpha = fw.freeform_obstacle_alpha(theta, alpha_min=0.01)
-cfg = fw.V5AssimilationConfig(dt=0.15/16, horizon_schedule=(4,), checkpoint_steps=2)
-states = fw.rollout_v5(grid, alpha, cond, 4, cfg)
-probes = fw.PhysicalProbeSpec(((0.41, 0.46), (0.65, 0.61)))
-loss = probes.sample(states, grid).square().mean()
-dtheta, dspeed = torch.autograd.grad(loss, (theta, speed))
-print(dtheta.norm().item(), dspeed.item())
+grid = fw.make_cylinder_domain(32, 16, lx=32, ly=16, cx=8, cy=8, radius=2)
+cond = fw.condition_vector(torch.tensor(1., dtype=torch.double), 1., 4/50, grid)
+solver = fw.ImplicitPIMPLESolver(grid)
+model = fw.InSituVelocityPressurePredictor(grid)
+flux = grid.boundary_flux(cond[0])
+velocity, impulse = solver.scf.project(flux, flux, plan=solver.plan)
+prev, older, dt = (velocity, torch.zeros_like(impulse)), None, 2.
+
+for step in range(10):
+    history = fw.BDFHistory(prev[0], older)
+    def residual(u, p):
+        return solver.evaluate_residuals(u, p, history, dt, cond, grid)
+
+    guess, record = model.predict(prev, residual, bc_flux=flux)
+    state, info = solver.solve(guess, history, dt, cond)
+    model.observe(state)
+    older, prev = prev[0], state
+    print(step, record.accepted, info.outer_iters, info.continuity)
 ```
 
-Pass `config=cfg` to `invert_long_horizon_vortex_4dvar(grid, probes, observations, config=cfg)` for joint fitting. Observations have shape (time, sites, 2). Pass a trained V5 model as `model` to use its closure. MAC components have trailing dimensions (nx+1, ny) and (nx, ny+1). Time sits immediately before space. The condition vector is [U, ρ, μ, Re, Lx, Ly]. The sharp oracle and sampling function default to MUSCL. The archived protocols explicitly select the legacy stencil, and the older porous configuration retains plug-flow initialization.
+## Reproduction
 
-## Reproduce and verify
+All measurements ran sequentially in **hpclogin job 329238** on node17, one NVIDIA L40 (46,068 MiB), eight CPU slots, driver 535.129.03, CUDA 12.1, PyTorch 2.5.1+cu121 and Python 3.10.20 from `$HOME/apps/mlip-gpu-env/bin/python`. The scheduler recorded 53 min 50 s of execution. The benchmark recorded 3,222.70 s, including spin-up and 4D-Var data generation.
 
-All experiments ran sequentially in **hpc-cluster job 328616** on node01 with one NVIDIA L40 and eight CPU slots. The executable was `/path/to/hpc_home/apps/mlip-gpu-env/bin/python` (Python 3.10.20, PyTorch 2.5.1+cu121, CUDA 12.1). The scheduler recorded 16 min 6 s from start to completion. The solver study took 68.62 s, the control matrix including training 441.14 s, the 50-frame comparison 154.86 s and the noise study 295.45 s. The `nvidia-smi` monitor checked at startup, every ten seconds and after each section. **100 samples** recorded zero other compute PIDs and zero query failures. Sampling can miss brief overlaps.
+The queue permits GPU sharing. An earlier preflight on node24 detected two compute PIDs and exited before benchmarking. The successful allocation requested 45,500 MiB on one GPU. At startup, every ten seconds and at checkpoints, `nvidia-smi` recorded **347 samples, no other compute PIDs and no failed queries**. Brief overlaps between samples cannot be ruled out.
 
-The [report checks](tests/test_v050_report.py) recompute overlap and condition errors, check train/test separation and paired data, and verify the timing and uncertainty summaries. Tables round measured values for readability. Full precision metrics, loss histories and seven-decimal field maps are in the GPU JSON.
+The timing windows exclude common geometry and data preparation, wake development, PDE kernel warm-up, matching of reference inputs, validation and file output. The online predictor starts from scratch inside the timing window. The cluster runs only the [scheduled launcher](benchmarks/run_gpu_v060.sh). Stage the package and benchmark Python files in the v060 run directory, then submit from that directory.
 
-For local verification from the repository root, run the following with the installed dev and figure dependencies. The smoke command uses small CPU grids and writes a separate report.
+```sh
+jsub -q gpu -gpgpu "1 gmem=45500" -n 8 -J pxd_v060 -o gpu.out -e gpu.err bash benchmarks/run_gpu_v060.sh
+```
+
+For local development, install the project with its `dev` and `figures` extras. The CPU smoke run writes a separate small report. The renderer uses the synchronized GPU report and produces the three figures at 600 dpi.
 
 ```powershell
 $py = 'C:/Users/DELL/AppData/Local/Programs/Python/Python312/python.exe'
 & $py -m pytest -q
 & $py -m ruff check src tests scripts benchmarks
-& $py benchmarks/run_v050_gpu_bench.py --fast-cpu
-& $py scripts/render_v050_figures.py
+& $py benchmarks/run_v060_gpu_bench.py --fast-cpu
+& $py scripts/render_v060_figures.py
 ```
 
-[The launcher](benchmarks/run_gpu_v050.sh) requires a scheduled allocation. Only stage code, submit and monitor on hpc-cluster. The run creates its own trajectories. The local upload can be prepared from a committed checkout with LF line endings for the shell script.
+[The report tests](tests/test_v060_report.py) recompute the velocity probe periods, timings, sustained break-even points, acceptance fractions and gradient errors from the recorded traces.
 
-```powershell
-$remote = '/path/to/hpc_home/running/PxD_Fluid_World_v050'
-$key = '~/.ssh/<HPC_SSH_KEY>'
-$cluster = '<USER>@<HPC_HOST>'
-New-Item -ItemType Directory -Force data
-git archive --format=tar.gz -o data/v050_code.tar.gz HEAD src/pxd_fluid_world 'benchmarks/*.py' benchmarks/run_gpu_v050.sh
-ssh -o BatchMode=yes -i $key $cluster "mkdir -p $remote"
-scp -o BatchMode=yes -i $key data/v050_code.tar.gz "${cluster}:$remote/"
-```
+## Earlier work
 
-On hpc-cluster, check the scheduler's current L40 availability. The measured submission added `-m node01` to select the idle host shown at the time.
+[The v0.5 archive](V050_RESULTS.md) includes the earlier solver and tomography demonstrations, model comparisons and reproduction instructions.
 
-```sh
-source /etc/profile
-cd /path/to/hpc_home/running/PxD_Fluid_World_v050
-tar -xzf v050_code.tar.gz
-jhosts -l
-jjobs -u all -q gpu
-jsub -q gpu -gpgpu 1 -n 8 -J pxd_fluid_v050 -o run.out -e run.err bash benchmarks/run_gpu_v050.sh
-```
+[![arXiv](https://img.shields.io/badge/arXiv-2612.24987-b31b1b.svg)](https://arxiv.org/abs/2612.24987)
 
-After successful completion, retrieve the report, regenerate the three 600 dpi PNGs and optionally replay the matrix locally. Only the CPU replay needs the matching checkpoints, which stay outside Git along with generated data.
-
-```powershell
-scp -o BatchMode=yes -i $key "${cluster}:$remote/benchmarks/v050_gpu_benchmark.json" benchmarks/
-& $py scripts/render_v050_figures.py
-New-Item -ItemType Directory -Force checkpoints
-scp -o BatchMode=yes -i $key "${cluster}:$remote/checkpoints/v050_*.pt" checkpoints/
-& $py benchmarks/audit_v050.py
-```
+Xin Chen, *Don't Open the Box: Evolving Matter in Latent Space with Self-Consistent Electro-Atomic World Models*, [arXiv:2612.24987](https://arxiv.org/abs/2612.24987) (2026).

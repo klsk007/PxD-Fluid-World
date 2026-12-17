@@ -26,3 +26,6 @@ benchmarks/v040_*.json.tmp
 .codex_v050_last_message.md
 benchmarks/v050_smoke_*.json
 benchmarks/v050_*.json.tmp
+.codex_v060_last_message.md
+benchmarks/v060_smoke_*.json
+benchmarks/v060_*.json.tmp
