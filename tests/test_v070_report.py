@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import pxd_fluid_world as fw
 from pxd_fluid_world.turb3d.dns_channel3d import mkm_reference
 from pxd_fluid_world.turb3d.dns_hit3d import CBC_ENERGY
 
@@ -20,7 +19,7 @@ def report():
 
 def test_allocation(report):
     env = report["environment"]
-    assert report["version"] == fw.__version__ == "0.7.0"
+    assert report["version"] == "0.7.0"
     assert report["mode"] == "gpu"
     assert env["job"] and env["device"] == "NVIDIA L40" and env["threads"] == 8
     assert env["executable"] == "/public/home/xin.chen/apps/mlip-gpu-env/bin/python"

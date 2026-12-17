@@ -161,6 +161,20 @@ class HIT3D:
         power = (band.abs().square() * self._weight).sum((-4, -3, -2, -1), keepdim=True)
         return band * (self.forcing / power.clamp_min(torch.finfo(self.dtype).eps))
 
+    def thermostat(self, q: Tensor, target: Tensor | float) -> Tensor:
+        """Supply the energy deficit in 0 < |k| <= 2 only, after a free step.
+
+        The low band retains its phases and relative modal energies. No
+        fitted shell (4 through 10) is actuated. If the unforced modes
+        already exceed the target, drain at most the entire forced band.
+        """
+        density = 0.5 * q.abs().square().sum(-4, keepdim=True) * self._weight
+        dims = (-3, -2, -1)
+        deficit = target - density.sum(dims, keepdim=True)
+        low = (density * self._forced).sum(dims, keepdim=True)
+        factor = (1 + deficit / low.clamp_min(1e-16)).clamp_min(1e-16).sqrt()
+        return q * (1 + (factor - 1) * self._forced)
+
     def nonlinear_hat(self, q: Tensor) -> Tensor:
         """Compute P(u × ω) on the 3/2 mesh, then add low-mode forcing."""
         padded = self._pad(torch.cat((q, self.curl_hat(q)), -4))
@@ -202,6 +216,35 @@ class HIT3D:
     def spectrum(self, u: Tensor) -> Tensor:
         """Unit-width radial shells. Sum including k=0 equals kinetic energy."""
         return self._spectrum_hat(self.fft(u))
+
+    def cbc_initial_hat(self, seed: int, radial_power: float) -> Tensor:
+        """Resolve CBC-42 shell integrals, including the origin-to-first-bin gap.
+
+        Use midpoint quadrature of log-interpolated E(k), with a k²
+        continuation below the first measured point. All resolved shells
+        together carry the Table 4 kinetic energy. Within a shell there are
+        more modes near the outer edge. A radial population weight allows
+        calibrating this sub-bin ambiguity without changing any bin total.
+        """
+        if self.forcing:
+            raise ValueError("CBC decay requires zero forcing")
+        kc, ec = (t.numpy() for t in cbc_spectrum(42))
+        edges = np.arange(0.5, self.n / 2, 1.0)
+        edges[0] = 0
+        k = edges[:-1, None] + np.diff(edges)[:, None] * ((np.arange(128) + 0.5) / 128)
+        e = np.exp(np.interp(np.log(k), np.log(kc), np.log(ec), right=-np.inf))
+        integrals = (e * np.minimum(k / kc[0], 1) ** 2).mean(1) * np.diff(edges)
+        target = torch.zeros(self.n, device=self.device, dtype=self.dtype)
+        target[1 : self.n // 2] = torch.as_tensor(integrals * (CBC_ENERGY[42] / integrals.sum()))
+        q = self.fft(self.initialize(seed)) * self._keep
+        radius = self.k2.clamp_min(1).sqrt() / self._shell.clamp_min(1)
+        exponent = torch.where(self._shell <= 3, radial_power, 2.0)
+        return self.match_shells(q * radius.pow(-0.5 * exponent), target)
+
+    def match_shells(self, q: Tensor, target: Tensor) -> Tensor:
+        """Restore shell magnitudes during preconditioning *before* station 42."""
+        scale = (target / self._spectrum_hat(q).clamp_min(1e-30)).sqrt()
+        return q * scale[self._shell]
 
     def initialize(self, seed: int = 0) -> Tensor:
         """Solenoidal random phases with CBC-42 shape or low-k forced startup.

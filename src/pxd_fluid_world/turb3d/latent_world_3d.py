@@ -2,8 +2,8 @@
 
 States have shape (batch, channels, x, y, z). Only the first three channels
 represent velocities. The compression factor is a ratio of *spatial sites*,
-64 for HIT and 48 for the channel. For either system the default latent grid
-has 32**3 sites. The neural path uses float32 by default even when velocity,
+64 for HIT and 32 for the wall-resolved v0.8 channel. The 12-channel v0.7
+configuration is retained for replay. The neural path uses float32 even when velocity,
 pressure, spectral transforms and the accumulated state use float64.
 """
 
@@ -17,6 +17,7 @@ from torch.nn import functional as F
 
 from .dns_channel3d import ChannelDNS
 from .dns_hit3d import HIT3D
+from .sgs import MultibandSGS
 
 Shape = tuple[int, int, int]
 
@@ -38,6 +39,7 @@ def _resize_hat(q: Tensor, shape: Shape, channel: bool) -> Tensor:
 
 def _interpolate_y(src: ChannelDNS, dst: ChannelDNS) -> Tensor:
     """Four-point Lagrange transfer, including the two zero Dirichlet traces."""
+
     def matrix(nodes, points, face):
         n = nodes.numel()
         i = (torch.searchsorted(nodes, points) - 2).clamp(0, n - 4)
@@ -86,8 +88,10 @@ class _Autoencoder(nn.Module):
             raise ValueError("expected channels > 3, positive nu and nonnegative forcing")
         if not self.channel and (len(set(self.shape)) > 1 or len(set(latent_shape)) > 1):
             raise ValueError("HIT requires cubic grids")
-        if len(self.shape) != 3 or len(latent_shape) != 3 or any(
-            m < 4 or m % 2 or n % m for n, m in zip(self.shape, latent_shape)
+        if (
+            len(self.shape) != 3
+            or len(latent_shape) != 3
+            or any(m < 4 or m % 2 or n % m for n, m in zip(self.shape, latent_shape))
         ):
             raise ValueError("need integer strides and even latent sizes >= 4")
         stride = tuple(n // m for n, m in zip(self.shape, latent_shape))
@@ -99,6 +103,24 @@ class _Autoencoder(nn.Module):
             channels, 3, stride, stride=stride, bias=False, device=device
         )
         nn.init.normal_(self.lift.weight, std=0.005)
+        self.enhanced = channels >= 20
+        if self.enhanced:
+            # Sub-pixel residual refinement before the expensive fine-grid FFT.
+            self.detail = nn.Sequential(
+                nn.Conv3d(channels, 48, 1, device=device),
+                nn.SiLU(),
+                nn.Conv3d(
+                    48,
+                    48,
+                    3,
+                    padding=1,
+                    device=device,
+                    padding_mode="zeros" if self.channel else "circular",
+                ),
+                nn.SiLU(),
+                nn.Conv3d(48, channels, 1, device=device),
+            )
+            nn.init.normal_(self.lift.weight, std=0.04)
         self._prepare(torch.empty(0, device=device, dtype=dtype))
 
     def _prepare(self, u: Tensor) -> None:
@@ -117,6 +139,14 @@ class _Autoencoder(nn.Module):
         else:
             self.fine = HIT3D(self.shape[0], nu=self.nu, forcing=self.forcing, **kw)
             self.coarse = HIT3D(self.latent_shape[0], nu=self.nu, forcing=self.forcing, **kw)
+        if self.enhanced:
+            # Smooth the block images, keep resolved HIT shells intact and
+            # taper the high end of the subcell bandwidth before projection.
+            if self.channel:
+                self.envelope = self.fine.keep
+            else:
+                r = self.fine.k2.sqrt() / (self.coarse.n / 2)
+                self.envelope = ((r - 0.96) * 5).clamp(0, 1) * (1 + (r / 1.7) ** 6).rsqrt()
         self._plan_key = key
 
     def _fluctuation(self, x: Tensor) -> Tensor:
@@ -141,10 +171,18 @@ class _Autoencoder(nn.Module):
         if self.channel:
             q = self.up.to(q) @ q
         q = _resize_hat(q, self.shape, self.channel)
-        h = self.lift(self._fluctuation(z.to(self.lift.weight))).to(z)
+        x = self._fluctuation(z.to(self.lift.weight))
+        if self.enhanced:
+            x = x + self.detail(x)
+            # Remove cell-periodic replicas of the latent DC component.
+            x = x - x.mean((-3, -1) if self.channel else (-3, -2, -1), keepdim=True)
+        h = self.lift(x).to(z)
         if self.channel:
             h = self._fluctuation(h) * self.wall
-        return self.fine.ifft(self.fine.project_hat(q + self.fine.fft(h)))
+        detail = self.fine.fft(h)
+        if self.enhanced:
+            detail = detail * self.envelope
+        return self.fine.ifft(self.fine.project_hat(q + detail))
 
     def forward(self, u: Tensor) -> Tensor:
         return self.decode(self.encode(u))
@@ -209,25 +247,25 @@ class _SpectralClosure(nn.Module):
         return (coeff * scale).chunk(2, dim=1), memory.to(z)
 
 
-def _hit_step(g: HIT3D, q: Tensor, coeff, dt: float, project: bool) -> Tensor:
+def _hit_step(g: HIT3D, q: Tensor, coeff, dt: float, project: bool, energy=None) -> Tensor:
     """Rotational advection (curl gives vortex stretching), IF-RK3 diffusion.
 
     A spherical spectral truncation confines all nonlinear operations to
-    latent sites. SGS stress contributes -ν_sgs(k) |k|² q, nonpositive in
-    the modal energy budget for nonnegative coefficients.
+    latent sites. v0.8 supplies a net modal rate including backscatter.
     """
-    a, b = coeff
     r = g.k2 / (g.n / 2) ** 2
     keep = r < 1
     q = q * keep
-    nu_sgs = a + 2 * b * r.square()
-    half = (-0.5 * dt * (g.nu + nu_sgs) * g.k2).exp()
+    if energy is None:
+        a, b = coeff
+        coeff = (a + 2 * b * r.square()) * g.k2
+    half = (-0.5 * dt * (g.nu * g.k2 + coeff)).exp()
     full = half.square()
 
     def rate(p):
         u, w = g.ifft(torch.cat((p, g.curl_hat(p)), dim=1)).chunk(2, dim=1)
         f = g.fft(torch.linalg.cross(u, w, dim=1)) * keep
-        if g.forcing:
+        if g.forcing and energy is None:
             f = f + g.force_hat(p)
         return g.project_hat(f) if project else f
 
@@ -235,6 +273,8 @@ def _hit_step(g: HIT3D, q: Tensor, coeff, dt: float, project: bool) -> Tensor:
     mid = rate(half * (q + (dt / 2) * f))
     end = rate(full * (q - dt * f) + (2 * dt) * half * mid)
     p = full * (q + (dt / 6) * f) + (dt / 6) * (4 * half * mid + end)
+    if g.forcing and energy is not None:
+        p = g.thermostat(p, energy)
     return g.ifft(g.project_hat(p) if project else p)
 
 
@@ -256,7 +296,9 @@ def _wall_sgs(g: ChannelDNS, u: Tensor, nu: Tensor) -> Tensor:
     return torch.stack((du, dv, dw), 1)
 
 
-def _channel_step(g: ChannelDNS, q: Tensor, coeff, dt: float, project: bool, forcing: float):
+def _channel_step(
+    g: ChannelDNS, q: Tensor, coeff, dt: float, project: bool, forcing: float, feedback=None
+):
     """Projected SSPRK3 in a translating frame with exact Fourier translation."""
     horizontal, vertical = coeff
     # Absorb mean sweeping into a phase rotation to relax the coarse CFL.
@@ -267,6 +309,8 @@ def _channel_step(g: ChannelDNS, q: Tensor, coeff, dt: float, project: bool, for
     def stage(p, weight):
         u = g.ifft(p)
         rate = g.advection(u - shift) + forcing * g.force
+        if feedback is not None:
+            rate = rate + feedback
         rate = rate + g.nu * g._dy_matrix(g.ly, u) + _wall_sgs(g, u, vertical)
         rhs = g.fft(rate) * g.keep - (g.nu + horizontal) * g.k_sq * p
         trial = (1 - weight) * q + weight * (p + dt * rhs)
@@ -307,10 +351,34 @@ class PxD3DLatentWorldModel(nn.Module):
             raise ValueError("system must be 'hit' or 'channel'")
         cls = Channel3DLatentAutoencoder if system == "channel" else Hit3DLatentAutoencoder
         self.autoencoder = cls(
-            shape, latent_shape, channels, nu=nu, forcing=forcing, device=device, dtype=dtype,
-            lx=lx, lz=lz, stretch=stretch,
+            shape,
+            latent_shape,
+            channels,
+            nu=nu,
+            forcing=forcing,
+            device=device,
+            dtype=dtype,
+            lx=lx,
+            lz=lz,
+            stretch=stretch,
         )
-        self.closure = _SpectralClosure(channels, device)
+        if self.autoencoder.enhanced:
+            self.closure = MultibandSGS(channels, self.autoencoder.coarse, device)
+        else:
+            self.closure = _SpectralClosure(channels, device)
+
+    @classmethod
+    def v080(cls, system="hit", **kwargs):
+        """The matched 24-channel benchmark models with wall-resolved y."""
+        shape = (32, 48, 32) if system == "channel" else (32,) * 3
+        return cls(system, channels=24, latent_shape=shape, **kwargs)
+
+    @torch.no_grad()
+    def fit_moments(self, frames, dt):
+        """Identify subgrid statistics once, exclusively on training frames."""
+        grid = self.autoencoder.coarse
+        velocities = (self.encode(u[None])[0, :3].clone() for u in frames)
+        self.closure.fit_moments(velocities, grid, dt, self.autoencoder.forcing)
 
     def encode(self, u: Tensor) -> Tensor:
         return self.autoencoder.encode(u, project=self.constrained)
@@ -337,12 +405,18 @@ class PxD3DLatentWorldModel(nn.Module):
         ae._prepare(z)
         grid = ae.coarse
         q = grid.fft(z[:, :3])
-        coeff, memory = self.closure(z, q, grid, dt, self.constrained)
+        feedback = None
+        if ae.enhanced:
+            if not ae.channel:
+                q = q * (grid.k2 < (grid.n / 2) ** 2)
+            coeff, memory, feedback = self.closure(z, q, grid, dt, self.constrained)
+        else:
+            coeff, memory = self.closure(z, q, grid, dt, self.constrained)
         if ae.channel:
-            u, phase = _channel_step(grid, q, coeff, dt, self.constrained, ae.forcing)
+            u, phase = _channel_step(grid, q, coeff, dt, self.constrained, ae.forcing, feedback)
             memory = grid.ifft(grid.fft(memory) * phase)
         else:
-            u = _hit_step(grid, q, coeff, dt, self.constrained)
+            u = _hit_step(grid, q, coeff, dt, self.constrained, feedback)
         return torch.cat((u, memory), dim=1)
 
     def rollout_latent(self, z: Tensor, dt: float, steps: int) -> Tensor:
